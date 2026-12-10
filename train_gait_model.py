@@ -342,7 +342,12 @@ def main():
         tmp = status_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
-        os.replace(tmp, status_path)
+        for _ in range(5):
+            try:
+                os.replace(tmp, status_path)
+                break
+            except PermissionError:
+                time.sleep(0.02)
 
     try:
         while is_infinite or cycle < num_cycles:
