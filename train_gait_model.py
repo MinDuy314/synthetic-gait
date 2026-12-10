@@ -1,17 +1,21 @@
-"""Multi-task gait classifier & biomechanics predictor (continuous 10-epoch-per-cycle).
+"""Multi-task, multi-view gait & biomechanics trainer (continuous 10-epoch-per-cycle).
 
-Predicts simultaneously from 3D pose sequences:
-  1. Gait pathology class (`normal`, `hemiparetic`, `post_op`, `shuffling`)
-  2. Per-frame biomechanics: walking speed (m/s), cadence (spm),
-     L/R hip flexion (deg), L/R knee flexion (deg), L/R ankle dorsiflexion (deg)
-  3. Per-frame gait phase: L/R stance vs swing
-  4. Window summary: mean speed, mean cadence, 6 joint ROMs (deg), severity
+Learns from 3D joints (`joints_3d_m`) + Front 2D view + Side 2D view (`views_2d_px`),
+and predicts all logged ground-truth outputs simultaneously:
+  1. Gait profile (`normal`, `hemiparetic`, `post_op`, `shuffling`)
+  2. Affected side (`none`, `left`, `right`, `both`)
+  3. Walking aid (`none`, `cane`, `crutches`, `rollator`, `walker`)
+  4. Per-frame biomechanics: walking speed (m/s), cadence (spm),
+     L/R hip/knee/ankle flexion (deg), min_foot_z_m (clearance), L/R cycle % (sin/cos)
+  5. Per-frame phase & events: L/R stance/swing + L/R initial_contact & toe_off (events.csv)
+  6. Window summary: mean speed, mean cadence, 6 joint ROMs (deg), severity, L/R stance %
 
 Usage:
   python train_gait_model.py --config train_config.json --continuous
 """
 
 import argparse
+import csv
 import json
 import os
 import random
@@ -27,14 +31,23 @@ from torch.utils.data import DataLoader, Dataset
 from extract_pose import extract_pose_json
 
 JOINT_KEYS = [
-    "pelvis", "spine_top",
-    "left_hip", "left_knee", "left_ankle",
-    "right_hip", "right_knee", "right_ankle",
-    "left_shoulder", "left_elbow", "left_wrist",
-    "right_shoulder", "right_elbow", "right_wrist",
+    "pelvis", "nose", "spine_top",
+    "left_shoulder", "right_shoulder",
+    "left_elbow", "right_elbow",
+    "left_wrist", "right_wrist",
+    "left_hip", "right_hip",
+    "left_knee", "right_knee",
+    "left_ankle", "right_ankle",
+    "left_heel", "right_heel",
+    "left_foot_index", "right_foot_index",
 ]
-MIRROR_PAIRS = [(2, 5), (3, 6), (4, 7), (8, 11), (9, 12), (10, 13)]
+MIRROR_PAIRS = [(3, 4), (5, 6), (7, 8), (9, 10), (11, 12), (13, 14), (15, 16), (17, 18)]
 
+AFFECTED_SIDES = ["none", "left", "right", "both"]
+AID_TYPES = ["none", "cane", "crutches", "rollator", "walker"]
+
+# Per-frame regression targets:
+# [0]=speed, [1]=cadence, [2..7]=L/R hip/knee/ankle deg, [8]=min_foot_z_m, [9..12]=L/R cycle sin/cos
 FRAME_BIO_KEYS = [
     "walking_speed_ms",
     "cadence_spm",
@@ -45,20 +58,15 @@ FRAME_BIO_KEYS = [
     "left_ankle_dorsiflexion_deg",
     "right_ankle_dorsiflexion_deg",
 ]
-FRAME_BIO_SCALES = np.array([2.0, 150.0, 60.0, 60.0, 90.0, 90.0, 45.0, 45.0], dtype=np.float32)
+FRAME_BIO_SCALES = np.array(
+    [2.0, 150.0, 60.0, 60.0, 90.0, 90.0, 45.0, 45.0, 0.15, 1.0, 1.0, 1.0, 1.0],
+    dtype=np.float32,
+)
 
-SUMMARY_KEYS = [
-    "mean_walking_speed_ms",
-    "mean_cadence_spm",
-    "left_hip_flexion_rom_deg",
-    "right_hip_flexion_rom_deg",
-    "left_knee_flexion_rom_deg",
-    "right_knee_flexion_rom_deg",
-    "left_ankle_dorsiflexion_rom_deg",
-    "right_ankle_dorsiflexion_rom_deg",
-    "severity",
-]
-SUMMARY_SCALES = np.array([2.0, 150.0, 80.0, 80.0, 90.0, 90.0, 60.0, 60.0, 1.0], dtype=np.float32)
+SUMMARY_SCALES = np.array(
+    [2.0, 150.0, 80.0, 80.0, 90.0, 90.0, 60.0, 60.0, 1.0, 100.0, 100.0],
+    dtype=np.float32,
+)
 
 
 def _set_seed(seed):
@@ -77,13 +85,10 @@ def _resample_indices(n, target_len):
     return np.concatenate([idx, pad])
 
 
-def _frames_to_norm_pts(frames, target_len=60):
-    """Convert raw joint frames into pelvis-centered, height-normalized (T, 14, 3) + pelvis_vel (T, 3)."""
-    if not frames:
-        return None
-    n = len(frames)
+def _normalize_3d_frames(pose_frames, idx):
+    n = len(pose_frames)
     pts = np.zeros((n, len(JOINT_KEYS), 3), dtype=np.float32)
-    for i, fr in enumerate(frames):
+    for i, fr in enumerate(pose_frames):
         for j, k in enumerate(JOINT_KEYS):
             val = fr.get(k)
             if val is None and k == "spine_top":
@@ -92,29 +97,62 @@ def _frames_to_norm_pts(frames, target_len=60):
 
     pelvis = pts[:, 0:1, :]
     pts_rel = pts - pelvis
-    spine = pts_rel[:, 1, :]
-    ankle_mid = 0.5 * (pts_rel[:, 4, :] + pts_rel[:, 7, :])
+    spine = pts_rel[:, 2, :]
+    ankle_mid = 0.5 * (pts_rel[:, 13, :] + pts_rel[:, 14, :])
     body_h = max(0.25, float(np.median(np.linalg.norm(spine - ankle_mid, axis=-1))))
     pts_norm = pts_rel / body_h
 
     pelvis_vel = np.zeros((n, 3), dtype=np.float32)
     if n > 1:
         pelvis_vel[1:] = (pts[1:, 0, :] - pts[:-1, 0, :]) / body_h
-
-    idx = _resample_indices(n, target_len)
-    return pts_norm[idx], pelvis_vel[idx], idx
+    return pts_norm[idx], pelvis_vel[idx]
 
 
-def _pts_to_pos_vel(pts_norm, pelvis_vel):
-    vel = np.zeros_like(pts_norm)
-    vel[1:] = pts_norm[1:] - pts_norm[:-1]
-    vel[:, 0, :] = pelvis_vel
-    t = pts_norm.shape[0]
-    return np.concatenate([pts_norm.reshape(t, -1), vel.reshape(t, -1)], axis=-1)
+def _normalize_2d_view(raw_frames, view_name, idx):
+    n = len(raw_frames)
+    pts = np.zeros((n, len(JOINT_KEYS), 2), dtype=np.float32)
+    has_view = False
+    for i, fr in enumerate(raw_frames):
+        vdict = (fr.get("views_2d_px") or {}).get(view_name)
+        if not vdict:
+            continue
+        has_view = True
+        for j, k in enumerate(JOINT_KEYS):
+            jk = "neck" if (k == "spine_top" and k not in vdict) else k
+            jd = vdict.get(jk)
+            if jd is not None:
+                pts[i, j] = [float(jd.get("u", 0.0)), float(jd.get("v", 0.0))]
+
+    if not has_view:
+        t = len(idx)
+        return np.zeros((t, len(JOINT_KEYS), 2), dtype=np.float32), np.zeros((t, 2), dtype=np.float32)
+
+    pelvis = pts[:, 0:1, :]
+    pts_rel = pts - pelvis
+    spine = pts_rel[:, 2, :]
+    ankle_mid = 0.5 * (pts_rel[:, 13, :] + pts_rel[:, 14, :])
+    px_h = max(10.0, float(np.median(np.linalg.norm(spine - ankle_mid, axis=-1))))
+    pts_norm = pts_rel / px_h
+
+    pelvis_vel = np.zeros((n, 2), dtype=np.float32)
+    if n > 1:
+        pelvis_vel[1:] = (pts[1:, 0, :] - pts[:-1, 0, :]) / px_h
+    return pts_norm[idx], pelvis_vel[idx]
 
 
-class GaitMultiTaskDataset(Dataset):
-    """PyTorch Dataset with L/R-consistent 3D pose augmentation and biomechanics targets."""
+def _build_features(p3, pv3, pf, pvf, ps, pvs):
+    def _pv_flat(p, pv):
+        v = np.zeros_like(p)
+        v[1:] = p[1:] - p[:-1]
+        v[:, 0, :] = pv
+        t = p.shape[0]
+        return np.concatenate([p.reshape(t, -1), v.reshape(t, -1)], axis=-1)
+
+    return np.concatenate([_pv_flat(p3, pv3), _pv_flat(pf, pvf), _pv_flat(ps, pvs)], axis=-1)
+
+
+class GaitMultiViewDataset(Dataset):
+    """Multi-view (3D + front 2D + side 2D) dataset with consistent L/R augmentation."""
 
     def __init__(self, samples, augment=False):
         self.samples = samples
@@ -125,43 +163,138 @@ class GaitMultiTaskDataset(Dataset):
 
     def __getitem__(self, idx):
         s = self.samples[idx]
-        p = s["pts"].copy()
-        pv = s["pelvis_vel"].copy()
+        p3, pv3 = s["p3"].copy(), s["pv3"].copy()
+        pf, pvf = s["pf"].copy(), s["pvf"].copy()
+        ps, pvs = s["ps"].copy(), s["pvs"].copy()
         fbio = s["frame_bio"].copy()
-        fphase = s["frame_phase"].copy()
+        fev = s["frame_events"].copy()
         summ = s["summary"].copy()
+        side_lbl = s["side_label"]
 
         if self.augment:
             if random.random() < 0.5:
-                p[:, :, 0] = -p[:, :, 0]
-                pv[:, 0] = -pv[:, 0]
+                p3[:, :, 0] = -p3[:, :, 0]
+                pv3[:, 0] = -pv3[:, 0]
+                pf[:, :, 0] = -pf[:, :, 0]
+                pvf[:, 0] = -pvf[:, 0]
                 for a, b in MIRROR_PAIRS:
-                    p[:, [a, b]] = p[:, [b, a]]
+                    p3[:, [a, b]] = p3[:, [b, a]]
+                    pf[:, [a, b]] = pf[:, [b, a]]
+                    ps[:, [a, b]] = ps[:, [b, a]]
                 for a, b in [(2, 3), (4, 5), (6, 7)]:
                     fbio[:, [a, b]] = fbio[:, [b, a]]
                     summ[[a, b]] = summ[[b, a]]
-                fphase[:, [0, 1]] = fphase[:, [1, 0]]
+                fbio[:, [9, 11]] = fbio[:, [11, 9]]
+                fbio[:, [10, 12]] = fbio[:, [12, 10]]
+                summ[[9, 10]] = summ[[10, 9]]
+                fev[:, [0, 1]] = fev[:, [1, 0]]
+                fev[:, [2, 4]] = fev[:, [4, 2]]
+                fev[:, [3, 5]] = fev[:, [5, 3]]
+                if side_lbl == 1:
+                    side_lbl = 2
+                elif side_lbl == 2:
+                    side_lbl = 1
 
             yaw = random.uniform(-0.14, 0.14)
             c, sn = np.cos(yaw), np.sin(yaw)
-            x, y = p[:, :, 0].copy(), p[:, :, 1].copy()
-            p[:, :, 0] = c * x - sn * y
-            p[:, :, 1] = sn * x + c * y
-            pvx, pvy = pv[:, 0].copy(), pv[:, 1].copy()
-            pv[:, 0] = c * pvx - sn * pvy
-            pv[:, 1] = sn * pvx + c * pvy
+            x, y = p3[:, :, 0].copy(), p3[:, :, 1].copy()
+            p3[:, :, 0] = c * x - sn * y
+            p3[:, :, 1] = sn * x + c * y
+            pvx, pvy = pv3[:, 0].copy(), pv3[:, 1].copy()
+            pv3[:, 0] = c * pvx - sn * pvy
+            pv3[:, 1] = sn * pvx + c * pvy
 
-            p += np.random.normal(0.0, 0.008, size=p.shape).astype(np.float32)
+            p3 += np.random.normal(0.0, 0.008, size=p3.shape).astype(np.float32)
+            pf += np.random.normal(0.0, 0.006, size=pf.shape).astype(np.float32)
+            ps += np.random.normal(0.0, 0.006, size=ps.shape).astype(np.float32)
 
-        feat = _pts_to_pos_vel(p, pv)
+            # Random modality dropout (15%) so model learns from all views without over-relying on one
+            r = random.random()
+            if r < 0.05:
+                p3.fill(0.0)
+                pv3.fill(0.0)
+            elif r < 0.10:
+                pf.fill(0.0)
+                pvf.fill(0.0)
+            elif r < 0.15:
+                ps.fill(0.0)
+                pvs.fill(0.0)
+
+        feat = _build_features(p3, pv3, pf, pvf, ps, pvs)
         return (
             torch.from_numpy(feat),
             torch.tensor(s["label"], dtype=torch.long),
+            torch.tensor(side_lbl, dtype=torch.long),
+            torch.tensor(s["aid_label"], dtype=torch.long),
             torch.from_numpy(fbio),
-            torch.from_numpy(fphase),
+            torch.from_numpy(fev),
             torch.from_numpy(summ),
             torch.tensor(s["has_bio"], dtype=torch.bool),
         )
+
+
+def _load_events_map(trial_dir):
+    ev_path = os.path.join(trial_dir, "events.csv")
+    ev_map = defaultdict(set)
+    if not os.path.isfile(ev_path):
+        return ev_map
+    with open(ev_path, "r", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            try:
+                fidx = int(row["frame_index"])
+            except (KeyError, ValueError):
+                continue
+            ev_map[(row.get("side", ""), row.get("event_type", ""))].add(fidx)
+    return ev_map
+
+
+def _extract_gt_targets(gt_frames, idx, summary_dict, ev_map):
+    t = len(idx)
+    fbio = np.zeros((t, len(FRAME_BIO_SCALES)), dtype=np.float32)
+    fev = np.zeros((t, 6), dtype=np.float32)
+    has_bio = False
+
+    for out_i, src_i in enumerate(idx):
+        fr = gt_frames[src_i]
+        bio = fr.get("biomechanics")
+        if bio:
+            has_bio = True
+            for k_i, k in enumerate(FRAME_BIO_KEYS):
+                fbio[out_i, k_i] = float(bio.get(k, 0.0))
+            fbio[out_i, 8] = float(fr.get("min_foot_z_m", 0.0))
+            l_ang = 2.0 * np.pi * (float(bio.get("left_cycle_pct", 0.0)) / 100.0)
+            r_ang = 2.0 * np.pi * (float(bio.get("right_cycle_pct", 0.0)) / 100.0)
+            fbio[out_i, 9] = np.sin(l_ang)
+            fbio[out_i, 10] = np.cos(l_ang)
+            fbio[out_i, 11] = np.sin(r_ang)
+            fbio[out_i, 12] = np.cos(r_ang)
+
+            fev[out_i, 0] = 1.0 if bio.get("left_phase") == "swing" else 0.0
+            fev[out_i, 1] = 1.0 if bio.get("right_phase") == "swing" else 0.0
+
+            fnum = int(bio.get("frame_index", fr.get("frame", src_i + 1)))
+            if fnum in ev_map[("left", "initial_contact")]:
+                fev[out_i, 2] = 1.0
+            if fnum in ev_map[("left", "toe_off")]:
+                fev[out_i, 3] = 1.0
+            if fnum in ev_map[("right", "initial_contact")]:
+                fev[out_i, 4] = 1.0
+            if fnum in ev_map[("right", "toe_off")]:
+                fev[out_i, 5] = 1.0
+
+    summ = np.zeros(len(SUMMARY_SCALES), dtype=np.float32)
+    if has_bio:
+        summ[0] = float(np.mean(fbio[:, 0]))
+        summ[1] = float(np.mean(fbio[:, 1]))
+        for i, col in enumerate(range(2, 8), start=2):
+            summ[i] = float(np.max(fbio[:, col]) - np.min(fbio[:, col]))
+        summ[8] = float(summary_dict.get("severity", 0.0))
+        l_stance = [float(gt_frames[i]["biomechanics"].get("left_stance_target_pct", 60.0)) for i in idx if gt_frames[i].get("biomechanics")]
+        r_stance = [float(gt_frames[i]["biomechanics"].get("right_stance_target_pct", 60.0)) for i in idx if gt_frames[i].get("biomechanics")]
+        summ[9] = float(np.mean(l_stance)) if l_stance else 60.0
+        summ[10] = float(np.mean(r_stance)) if r_stance else 60.0
+
+    return fbio / FRAME_BIO_SCALES, fev, summ / SUMMARY_SCALES, has_bio
 
 
 def _load_video_pose_cached(video_path, cache_dir, max_frames=120):
@@ -174,36 +307,6 @@ def _load_video_pose_cached(video_path, cache_dir, max_frames=120):
         return json.load(f).get("frames", [])
 
 
-def _extract_gt_bio_targets(gt_frames, idx, summary_dict):
-    t = len(idx)
-    fbio = np.zeros((t, len(FRAME_BIO_KEYS)), dtype=np.float32)
-    fphase = np.zeros((t, 2), dtype=np.float32)
-    has_bio = False
-
-    for out_i, src_i in enumerate(idx):
-        bio = gt_frames[src_i].get("biomechanics")
-        if bio:
-            has_bio = True
-            for k_i, k in enumerate(FRAME_BIO_KEYS):
-                fbio[out_i, k_i] = float(bio.get(k, 0.0))
-            fphase[out_i, 0] = 1.0 if bio.get("left_phase") == "swing" else 0.0
-            fphase[out_i, 1] = 1.0 if bio.get("right_phase") == "swing" else 0.0
-
-    summ = np.zeros(len(SUMMARY_KEYS), dtype=np.float32)
-    if has_bio:
-        summ[0] = float(np.mean(fbio[:, 0]))
-        summ[1] = float(np.mean(fbio[:, 1]))
-        summ[2] = float(np.max(fbio[:, 2]) - np.min(fbio[:, 2]))
-        summ[3] = float(np.max(fbio[:, 3]) - np.min(fbio[:, 3]))
-        summ[4] = float(np.max(fbio[:, 4]) - np.min(fbio[:, 4]))
-        summ[5] = float(np.max(fbio[:, 5]) - np.min(fbio[:, 5]))
-        summ[6] = float(np.max(fbio[:, 6]) - np.min(fbio[:, 6]))
-        summ[7] = float(np.max(fbio[:, 7]) - np.min(fbio[:, 7]))
-        summ[8] = float(summary_dict.get("severity", 0.0))
-
-    return fbio / FRAME_BIO_SCALES, fphase, summ / SUMMARY_SCALES, has_bio
-
-
 def _load_gt_windows(trial_dir, win, label_id):
     gt_path = os.path.join(trial_dir, "ground_truth.json")
     with open(gt_path, "r", encoding="utf-8") as f:
@@ -212,23 +315,32 @@ def _load_gt_windows(trial_dir, win, label_id):
     if not raw_frames:
         return []
     summary_dict = gt.get("summary", {})
+    ev_map = _load_events_map(trial_dir)
+
+    side_name = summary_dict.get("affected_side", "none")
+    side_id = AFFECTED_SIDES.index(side_name) if side_name in AFFECTED_SIDES else 0
+    aid_name = summary_dict.get("aid_type", "none")
+    aid_id = AID_TYPES.index(aid_name) if aid_name in AID_TYPES else 0
+
     n = len(raw_frames)
     starts = [0] if n <= win else sorted(set([0, max(0, (n - win) // 2), n - win]))
     out = []
     for st in starts:
         sl = raw_frames if n <= win else raw_frames[st:st + win]
-        pose_frames = [fr["joints_3d_m"] for fr in sl]
-        res = _frames_to_norm_pts(pose_frames, target_len=win)
-        if res is None:
-            continue
-        pts_norm, pelvis_vel, idx = res
-        fbio, fphase, summ, has_bio = _extract_gt_bio_targets(sl, idx, summary_dict)
+        idx = _resample_indices(len(sl), win)
+        p3, pv3 = _normalize_3d_frames([fr["joints_3d_m"] for fr in sl], idx)
+        pf, pvf = _normalize_2d_view(sl, "front", idx)
+        ps, pvs = _normalize_2d_view(sl, "side_left", idx)
+        fbio, fev, summ, has_bio = _extract_gt_targets(sl, idx, summary_dict, ev_map)
         out.append({
-            "pts": pts_norm,
-            "pelvis_vel": pelvis_vel,
+            "p3": p3, "pv3": pv3,
+            "pf": pf, "pvf": pvf,
+            "ps": ps, "pvs": pvs,
             "label": label_id,
+            "side_label": side_id,
+            "aid_label": aid_id,
             "frame_bio": fbio,
-            "frame_phase": fphase,
+            "frame_events": fev,
             "summary": summ,
             "has_bio": has_bio,
         })
@@ -243,7 +355,7 @@ def load_dataset(cfg):
 
     classes = cfg["classes"]
     class_to_idx = {c: i for i, c in enumerate(classes)}
-    feature_source = cfg.get("feature_source", "ground_truth")
+    feature_source = cfg.get("feature_source", "multiview")
     cache_dir = os.path.join(dataset_dir, ".pose_cache")
     win = int(cfg.get("window_frames", 60))
 
@@ -272,24 +384,28 @@ def load_dataset(cfg):
         trial_dir = os.path.join(dataset_dir, s["dir"])
         is_val = s["dir"] in val_trials
 
-        if feature_source == "ground_truth":
+        if feature_source in ("ground_truth", "multiview"):
             windows = _load_gt_windows(trial_dir, win, y_id)
         else:
             windows = []
             for mp4 in sorted(f for f in os.listdir(trial_dir) if f.endswith(".mp4")):
                 frames = _load_video_pose_cached(os.path.join(trial_dir, mp4), cache_dir)
-                res = _frames_to_norm_pts(frames, target_len=win)
-                if res is not None:
-                    pts_norm, pelvis_vel, _ = res
-                    windows.append({
-                        "pts": pts_norm,
-                        "pelvis_vel": pelvis_vel,
-                        "label": y_id,
-                        "frame_bio": np.zeros((win, len(FRAME_BIO_KEYS)), dtype=np.float32),
-                        "frame_phase": np.zeros((win, 2), dtype=np.float32),
-                        "summary": np.zeros(len(SUMMARY_KEYS), dtype=np.float32),
-                        "has_bio": False,
-                    })
+                if not frames:
+                    continue
+                idx = _resample_indices(len(frames), win)
+                p3, pv3 = _normalize_3d_frames(frames, idx)
+                windows.append({
+                    "p3": p3, "pv3": pv3,
+                    "pf": np.zeros((win, len(JOINT_KEYS), 2), dtype=np.float32),
+                    "pvf": np.zeros((win, 2), dtype=np.float32),
+                    "ps": np.zeros((win, len(JOINT_KEYS), 2), dtype=np.float32),
+                    "pvs": np.zeros((win, 2), dtype=np.float32),
+                    "label": y_id, "side_label": 0, "aid_label": 0,
+                    "frame_bio": np.zeros((win, len(FRAME_BIO_SCALES)), dtype=np.float32),
+                    "frame_events": np.zeros((win, 6), dtype=np.float32),
+                    "summary": np.zeros(len(SUMMARY_SCALES), dtype=np.float32),
+                    "has_bio": False,
+                })
 
         if is_val:
             va_samples.extend(windows)
@@ -297,13 +413,13 @@ def load_dataset(cfg):
             tr_samples.extend(windows)
 
     return (
-        GaitMultiTaskDataset(tr_samples, augment=bool(cfg.get("augment", True))),
-        GaitMultiTaskDataset(va_samples, augment=False),
+        GaitMultiViewDataset(tr_samples, augment=bool(cfg.get("augment", True))),
+        GaitMultiViewDataset(va_samples, augment=False),
     )
 
 
 class GaitMultiTaskModel(nn.Module):
-    def __init__(self, in_dim=84, hidden_dim=96, num_classes=4, dropout=0.30):
+    def __init__(self, in_dim=266, hidden_dim=128, num_classes=4, dropout=0.30):
         super().__init__()
         self.in_proj = nn.Sequential(
             nn.Linear(in_dim, hidden_dim),
@@ -325,16 +441,26 @@ class GaitMultiTaskModel(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(hidden_dim // 2, num_classes),
         )
+        self.side_head = nn.Sequential(
+            nn.Linear(hidden_dim * 2, hidden_dim // 2),
+            nn.GELU(),
+            nn.Linear(hidden_dim // 2, len(AFFECTED_SIDES)),
+        )
+        self.aid_head = nn.Sequential(
+            nn.Linear(hidden_dim * 2, hidden_dim // 2),
+            nn.GELU(),
+            nn.Linear(hidden_dim // 2, len(AID_TYPES)),
+        )
         self.frame_bio_head = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim // 2),
             nn.GELU(),
-            nn.Linear(hidden_dim // 2, len(FRAME_BIO_KEYS)),
+            nn.Linear(hidden_dim // 2, len(FRAME_BIO_SCALES)),
         )
-        self.frame_phase_head = nn.Linear(hidden_dim, 2)
+        self.frame_event_head = nn.Linear(hidden_dim, 6)
         self.summary_head = nn.Sequential(
             nn.Linear(hidden_dim * 2, hidden_dim // 2),
             nn.GELU(),
-            nn.Linear(hidden_dim // 2, len(SUMMARY_KEYS)),
+            nn.Linear(hidden_dim // 2, len(SUMMARY_SCALES)),
         )
 
     def forward(self, x):
@@ -345,51 +471,55 @@ class GaitMultiTaskModel(nn.Module):
         pooled = torch.cat([out.mean(dim=1), out.max(dim=1).values], dim=-1)
         return {
             "cls_logits": self.cls_head(pooled),
+            "side_logits": self.side_head(pooled),
+            "aid_logits": self.aid_head(pooled),
             "frame_bio": self.frame_bio_head(out),
-            "frame_phase": self.frame_phase_head(out),
+            "frame_events": self.frame_event_head(out),
             "summary": self.summary_head(pooled),
         }
 
 
-def _compute_losses(out, yb, fbio, fphase, summ, has_bio, cls_crit, reg_crit, bce_crit):
+def _compute_losses(out, yb, sb, ab, fbio, fev, summ, has_bio, cls_crit, reg_crit, phase_crit, ev_crit):
     loss_cls = cls_crit(out["cls_logits"], yb)
     if has_bio.any():
         m = has_bio
+        loss_side = cls_crit(out["side_logits"][m], sb[m])
+        loss_aid = cls_crit(out["aid_logits"][m], ab[m])
         loss_bio = reg_crit(out["frame_bio"][m], fbio[m])
-        loss_phase = bce_crit(out["frame_phase"][m], fphase[m])
+        loss_phase = phase_crit(out["frame_events"][m][:, :, :2], fev[m][:, :, :2])
+        loss_ev = ev_crit(out["frame_events"][m][:, :, 2:], fev[m][:, :, 2:])
         loss_sum = reg_crit(out["summary"][m], summ[m])
-        total = loss_cls + 1.5 * loss_bio + 0.5 * loss_phase + 1.0 * loss_sum
+        total = loss_cls + 0.5 * loss_side + 0.4 * loss_aid + 1.5 * loss_bio + 0.5 * loss_phase + 0.3 * loss_ev + 1.0 * loss_sum
     else:
-        loss_bio = torch.zeros_like(loss_cls)
-        loss_phase = torch.zeros_like(loss_cls)
-        loss_sum = torch.zeros_like(loss_cls)
         total = loss_cls
-    return total, loss_cls, loss_bio, loss_phase, loss_sum
+    return total
 
 
-def evaluate(model, loader, cls_crit, reg_crit, bce_crit, device, num_classes):
+def evaluate(model, loader, cls_crit, reg_crit, phase_crit, ev_crit, device, num_classes):
     model.eval()
-    total_loss, correct, total = 0.0, 0, 0
+    total_loss, correct, side_ok, aid_ok, total, bio_trials = 0.0, 0, 0, 0, 0, 0
     conf = np.zeros((num_classes, num_classes), dtype=int)
-    bio_err_sum = np.zeros(len(FRAME_BIO_KEYS), dtype=np.float64)
+    bio_err_sum = np.zeros(9, dtype=np.float64)
     rom_err_sum = np.zeros(6, dtype=np.float64)
+    stance_err_sum, cyc_err_sum = 0.0, 0.0
     phase_correct, phase_total, bio_frames = 0, 0, 0
-    sum_count = 0
 
     scales_bio = torch.from_numpy(FRAME_BIO_SCALES).to(device)
     scales_sum = torch.from_numpy(SUMMARY_SCALES).to(device)
 
     with torch.no_grad():
-        for xb, yb, fbio, fphase, summ, has_bio in loader:
+        for xb, yb, sb, ab, fbio, fev, summ, has_bio in loader:
             xb = xb.to(device, non_blocking=True)
             yb = yb.to(device, non_blocking=True)
+            sb = sb.to(device, non_blocking=True)
+            ab = ab.to(device, non_blocking=True)
             fbio = fbio.to(device, non_blocking=True)
-            fphase = fphase.to(device, non_blocking=True)
+            fev = fev.to(device, non_blocking=True)
             summ = summ.to(device, non_blocking=True)
             has_bio = has_bio.to(device, non_blocking=True)
 
             out = model(xb)
-            loss, _, _, _, _ = _compute_losses(out, yb, fbio, fphase, summ, has_bio, cls_crit, reg_crit, bce_crit)
+            loss = _compute_losses(out, yb, sb, ab, fbio, fev, summ, has_bio, cls_crit, reg_crit, phase_crit, ev_crit)
             total_loss += loss.item() * xb.size(0)
             preds = out["cls_logits"].argmax(dim=-1)
             correct += (preds == yb).sum().item()
@@ -399,30 +529,46 @@ def evaluate(model, loader, cls_crit, reg_crit, bce_crit, device, num_classes):
 
             if has_bio.any():
                 m = has_bio
+                side_ok += (out["side_logits"][m].argmax(dim=-1) == sb[m]).sum().item()
+                aid_ok += (out["aid_logits"][m].argmax(dim=-1) == ab[m]).sum().item()
+                bio_trials += int(m.sum().item())
+
                 pred_bio = out["frame_bio"][m] * scales_bio
                 true_bio = fbio[m] * scales_bio
-                bio_err_sum += (pred_bio - true_bio).abs().sum(dim=(0, 1)).cpu().numpy()
+                bio_err_sum += (pred_bio[:, :, :9] - true_bio[:, :, :9]).abs().sum(dim=(0, 1)).cpu().numpy()
                 bio_frames += pred_bio.shape[0] * pred_bio.shape[1]
+
+                # Cycle % circular MAE from sin/cos
+                for s_i, c_i in [(9, 10), (11, 12)]:
+                    p_ang = torch.atan2(pred_bio[:, :, s_i], pred_bio[:, :, c_i])
+                    t_ang = torch.atan2(true_bio[:, :, s_i], true_bio[:, :, c_i])
+                    diff = torch.remainder(p_ang - t_ang + np.pi, 2 * np.pi) - np.pi
+                    cyc_err_sum += (diff.abs() * (100.0 / (2 * np.pi))).sum().item()
 
                 pred_sum = out["summary"][m] * scales_sum
                 true_sum = summ[m] * scales_sum
                 rom_err_sum += (pred_sum[:, 2:8] - true_sum[:, 2:8]).abs().sum(dim=0).cpu().numpy()
-                sum_count += pred_sum.shape[0]
+                stance_err_sum += (pred_sum[:, 9:11] - true_sum[:, 9:11]).abs().sum().item()
 
-                ph_pred = (torch.sigmoid(out["frame_phase"][m]) > 0.5).float()
-                phase_correct += (ph_pred == fphase[m]).sum().item()
-                phase_total += fphase[m].numel()
+                ph_pred = (torch.sigmoid(out["frame_events"][m][:, :, :2]) > 0.5).float()
+                phase_correct += (ph_pred == fev[m][:, :, :2]).sum().item()
+                phase_total += fev[m][:, :, :2].numel()
 
     n = max(1, total)
     bf = max(1, bio_frames)
-    sc = max(1, sum_count)
+    bt = max(1, bio_trials)
     return {
         "loss": total_loss / n,
         "acc": correct / n,
+        "side_acc": side_ok / bt,
+        "aid_acc": aid_ok / bt,
         "speed_mae_ms": float(bio_err_sum[0] / bf),
         "cadence_mae_spm": float(bio_err_sum[1] / bf),
         "angle_mae_deg": float(np.mean(bio_err_sum[2:8] / bf)),
-        "rom_mae_deg": float(np.mean(rom_err_sum / sc)),
+        "foot_z_mae_mm": float((bio_err_sum[8] / bf) * 1000.0),
+        "cycle_mae_pct": float(cyc_err_sum / (2 * bf)),
+        "rom_mae_deg": float(np.mean(rom_err_sum / bt)),
+        "stance_mae_pct": float(stance_err_sum / (2 * bt)),
         "phase_acc": float(phase_correct / max(1, phase_total)),
         "confusion": conf,
     }
@@ -441,10 +587,10 @@ def _atomic_write_json(path, payload):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train multi-task gait classifier + biomechanics readout model")
+    parser = argparse.ArgumentParser(description="Train multi-view gait classifier + full biomechanics predictor")
     parser.add_argument("--config", type=str, default="train_config.json", help="Path to train config JSON")
-    parser.add_argument("--continuous", action="store_true", help="Run continuously until Ctrl+C (overrides num_cycles=0)")
-    parser.add_argument("--max-cycles", type=int, default=None, help="Optional cap on cycles (useful for testing)")
+    parser.add_argument("--continuous", action="store_true", help="Run continuously until Ctrl+C")
+    parser.add_argument("--max-cycles", type=int, default=None, help="Optional cap on cycles")
     args = parser.parse_args()
 
     with open(args.config, "r", encoding="utf-8") as f:
@@ -461,16 +607,18 @@ def main():
     va_loader = DataLoader(va_ds, batch_size=int(cfg.get("batch_size", 16)), shuffle=False, num_workers=nw, pin_memory=pin)
 
     classes = cfg["classes"]
+    in_dim = len(JOINT_KEYS) * (6 + 4 + 4)  # 3D (6) + front 2D (4) + side 2D (4) = 266
     model = GaitMultiTaskModel(
-        in_dim=len(JOINT_KEYS) * 6,
-        hidden_dim=int(cfg.get("hidden_dim", 96)),
+        in_dim=in_dim,
+        hidden_dim=int(cfg.get("hidden_dim", 128)),
         num_classes=len(classes),
         dropout=float(cfg.get("dropout", 0.30)),
     ).to(device)
 
     cls_crit = nn.CrossEntropyLoss(label_smoothing=float(cfg.get("label_smoothing", 0.05)))
     reg_crit = nn.SmoothL1Loss()
-    bce_crit = nn.BCEWithLogitsLoss()
+    phase_crit = nn.BCEWithLogitsLoss()
+    ev_crit = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([5.0], device=device))
 
     epochs_per_cycle = int(cfg.get("epochs_per_cycle", 10))
     num_cycles = int(cfg.get("num_cycles", 3))
@@ -505,7 +653,7 @@ def main():
     cycle = 0
     last_eval = None
 
-    print(f"Device: {device} | AMP: {use_amp} | Config: {args.config} | Mode: multi-task (cls + speed/cadence/angles/ROM/phase)")
+    print(f"Device: {device} | AMP: {use_amp} | Source: {cfg.get('feature_source', 'multiview')} (3D + front + side_left)")
     print(f"Dataset loaded: train={len(tr_ds)} windows (aug={cfg.get('augment', True)}), val/test={len(va_ds)} windows")
 
     def _write_live_status(state):
@@ -536,18 +684,20 @@ def main():
                 global_epoch += 1
                 model.train()
                 tr_loss, tr_correct, tr_total = 0.0, 0, 0
-                for xb, yb, fbio, fphase, summ, has_bio in tr_loader:
+                for xb, yb, sb, ab, fbio, fev, summ, has_bio in tr_loader:
                     xb = xb.to(device, non_blocking=True)
                     yb = yb.to(device, non_blocking=True)
+                    sb = sb.to(device, non_blocking=True)
+                    ab = ab.to(device, non_blocking=True)
                     fbio = fbio.to(device, non_blocking=True)
-                    fphase = fphase.to(device, non_blocking=True)
+                    fev = fev.to(device, non_blocking=True)
                     summ = summ.to(device, non_blocking=True)
                     has_bio = has_bio.to(device, non_blocking=True)
 
                     optimizer.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", enabled=use_amp):
                         out = model(xb)
-                        loss, _, _, _, _ = _compute_losses(out, yb, fbio, fphase, summ, has_bio, cls_crit, reg_crit, bce_crit)
+                        loss = _compute_losses(out, yb, sb, ab, fbio, fev, summ, has_bio, cls_crit, reg_crit, phase_crit, ev_crit)
                     scaler.scale(loss).backward()
                     scaler.unscale_(optimizer)
                     torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -559,70 +709,74 @@ def main():
                     tr_total += xb.size(0)
 
                 scheduler.step()
-                va_metrics = evaluate(model, va_loader, cls_crit, reg_crit, bce_crit, device, len(classes))
+                va = evaluate(model, va_loader, cls_crit, reg_crit, phase_crit, ev_crit, device, len(classes))
                 tr_loss /= max(1, tr_total)
                 tr_acc = tr_correct / max(1, tr_total)
                 lr_now = optimizer.param_groups[0]["lr"]
 
-                score = va_metrics["acc"] if best_metric == "val_acc" else va_metrics["loss"]
+                score = va["acc"] if best_metric == "val_acc" else va["loss"]
                 is_best = (score > best_score) if best_metric == "val_acc" else (score < best_score)
                 if is_best:
                     best_score = score
                     best_meta = {
                         "epoch": global_epoch,
                         "cycle": cycle,
-                        "val_loss": round(va_metrics["loss"], 4),
-                        "val_acc": round(va_metrics["acc"], 4),
-                        "speed_mae_ms": round(va_metrics["speed_mae_ms"], 4),
-                        "angle_mae_deg": round(va_metrics["angle_mae_deg"], 2),
-                        "rom_mae_deg": round(va_metrics["rom_mae_deg"], 2),
+                        "val_loss": round(va["loss"], 4),
+                        "val_acc": round(va["acc"], 4),
+                        "side_acc": round(va["side_acc"], 4),
+                        "aid_acc": round(va["aid_acc"], 4),
+                        "speed_mae_ms": round(va["speed_mae_ms"], 4),
+                        "angle_mae_deg": round(va["angle_mae_deg"], 2),
+                        "foot_z_mae_mm": round(va["foot_z_mae_mm"], 2),
+                        "rom_mae_deg": round(va["rom_mae_deg"], 2),
                     }
                     torch.save({"epoch": global_epoch, "cycle": cycle, "config": cfg, "model_state_dict": model.state_dict(), "metrics": best_meta}, best_path)
 
                 history.append({
-                    "epoch": global_epoch,
-                    "cycle": cycle,
-                    "lr": round(lr_now, 6),
-                    "train_loss": round(tr_loss, 4),
-                    "train_acc": round(tr_acc, 4),
-                    "val_loss": round(va_metrics["loss"], 4),
-                    "val_acc": round(va_metrics["acc"], 4),
-                    "speed_mae_ms": round(va_metrics["speed_mae_ms"], 4),
-                    "cadence_mae_spm": round(va_metrics["cadence_mae_spm"], 2),
-                    "angle_mae_deg": round(va_metrics["angle_mae_deg"], 2),
-                    "rom_mae_deg": round(va_metrics["rom_mae_deg"], 2),
-                    "phase_acc": round(va_metrics["phase_acc"], 4),
+                    "epoch": global_epoch, "cycle": cycle, "lr": round(lr_now, 6),
+                    "train_loss": round(tr_loss, 4), "train_acc": round(tr_acc, 4),
+                    "val_loss": round(va["loss"], 4), "val_acc": round(va["acc"], 4),
+                    "side_acc": round(va["side_acc"], 4), "aid_acc": round(va["aid_acc"], 4),
+                    "speed_mae_ms": round(va["speed_mae_ms"], 4),
+                    "cadence_mae_spm": round(va["cadence_mae_spm"], 2),
+                    "angle_mae_deg": round(va["angle_mae_deg"], 2),
+                    "foot_z_mae_mm": round(va["foot_z_mae_mm"], 2),
+                    "cycle_mae_pct": round(va["cycle_mae_pct"], 2),
+                    "rom_mae_deg": round(va["rom_mae_deg"], 2),
+                    "stance_mae_pct": round(va["stance_mae_pct"], 2),
+                    "phase_acc": round(va["phase_acc"], 4),
                 })
                 _write_live_status("training")
                 mark = " *BEST*" if is_best else ""
                 print(
                     f"  Epoch {global_epoch:3d} | lr={lr_now:.1e} | tr_loss={tr_loss:.4f} acc={tr_acc:.3f} | "
-                    f"val_loss={va_metrics['loss']:.4f} acc={va_metrics['acc']:.3f} "
-                    f"spd={va_metrics['speed_mae_ms']:.3f}m/s ang={va_metrics['angle_mae_deg']:.1f}deg{mark}"
+                    f"val_loss={va['loss']:.4f} acc={va['acc']:.3f} side={va['side_acc']:.2f} aid={va['aid_acc']:.2f} "
+                    f"spd={va['speed_mae_ms']:.3f} ang={va['angle_mae_deg']:.1f}deg{mark}"
                 )
 
             ckpt = torch.load(best_path, map_location=device, weights_only=False)
             model.load_state_dict(ckpt["model_state_dict"])
-            ev = evaluate(model, va_loader, cls_crit, reg_crit, bce_crit, device, len(classes))
+            ev = evaluate(model, va_loader, cls_crit, reg_crit, phase_crit, ev_crit, device, len(classes))
             last_eval = {
-                "cycle": cycle,
-                "best_epoch": ckpt["epoch"],
-                "loss": round(ev["loss"], 4),
-                "acc": round(ev["acc"], 4),
+                "cycle": cycle, "best_epoch": ckpt["epoch"],
+                "loss": round(ev["loss"], 4), "acc": round(ev["acc"], 4),
+                "side_acc": round(ev["side_acc"], 4), "aid_acc": round(ev["aid_acc"], 4),
                 "speed_mae_ms": round(ev["speed_mae_ms"], 4),
                 "cadence_mae_spm": round(ev["cadence_mae_spm"], 2),
                 "angle_mae_deg": round(ev["angle_mae_deg"], 2),
+                "foot_z_mae_mm": round(ev["foot_z_mae_mm"], 2),
+                "cycle_mae_pct": round(ev["cycle_mae_pct"], 2),
                 "rom_mae_deg": round(ev["rom_mae_deg"], 2),
+                "stance_mae_pct": round(ev["stance_mae_pct"], 2),
                 "phase_acc": round(ev["phase_acc"], 4),
-                "classes": classes,
-                "confusion_matrix": ev["confusion"].tolist(),
+                "classes": classes, "confusion_matrix": ev["confusion"].tolist(),
             }
             _atomic_write_json(history_path, {"best": best_meta, "epochs": history})
             _write_live_status("evaluated")
             print(
-                f"--- [Cycle {cycle} Eval @ Best (ep {ckpt['epoch']})] acc={ev['acc']:.3f} | "
-                f"speed_MAE={ev['speed_mae_ms']:.3f}m/s | cadence_MAE={ev['cadence_mae_spm']:.1f}spm | "
-                f"flex_MAE={ev['angle_mae_deg']:.1f}deg | ROM_MAE={ev['rom_mae_deg']:.1f}deg | phase_acc={ev['phase_acc']:.3f} ---"
+                f"--- [Cycle {cycle} Eval @ Best (ep {ckpt['epoch']})] acc={ev['acc']:.3f} side={ev['side_acc']:.2f} aid={ev['aid_acc']:.2f} | "
+                f"spd={ev['speed_mae_ms']:.3f}m/s flex={ev['angle_mae_deg']:.1f}deg foot_z={ev['foot_z_mae_mm']:.1f}mm "
+                f"cyc={ev['cycle_mae_pct']:.1f}% stance={ev['stance_mae_pct']:.1f}% phase={ev['phase_acc']:.3f} ---"
             )
     except KeyboardInterrupt:
         print("\nInterrupted by user. Saving history and exiting cleanly...")

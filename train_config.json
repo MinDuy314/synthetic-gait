@@ -1,7 +1,7 @@
 {
   "dataset_dir": "output/train_dataset",
   "checkpoint_dir": "output/checkpoints",
-  "feature_source": "ground_truth",
+  "feature_source": "multiview",
   "classes": ["normal", "hemiparetic", "post_op", "shuffling"],
   "epochs_per_cycle": 10,
   "num_cycles": 3,
