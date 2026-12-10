@@ -1,14 +1,8 @@
-"""Multi-task, multi-view gait & biomechanics trainer (continuous 10-epoch-per-cycle).
+"""GPU-accelerated multi-task, multi-view gait & biomechanics trainer.
 
 Learns from 3D joints (`joints_3d_m`) + Front 2D view + Side 2D view (`views_2d_px`),
-and predicts all logged ground-truth outputs simultaneously:
-  1. Gait profile (`normal`, `hemiparetic`, `post_op`, `shuffling`)
-  2. Affected side (`none`, `left`, `right`, `both`)
-  3. Walking aid (`none`, `cane`, `crutches`, `rollator`, `walker`)
-  4. Per-frame biomechanics: walking speed (m/s), cadence (spm),
-     L/R hip/knee/ankle flexion (deg), min_foot_z_m (clearance), L/R cycle % (sin/cos)
-  5. Per-frame phase & events: L/R stance/swing + L/R initial_contact & toe_off (events.csv)
-  6. Window summary: mean speed, mean cadence, 6 joint ROMs (deg), severity, L/R stance %
+with GPU-resident vectorized augmentation (zero CPU DataLoader bottleneck),
+3-layer BiGRU + Multi-Head Temporal Self-Attention, and 10-epoch eval cycles.
 
 Usage:
   python train_gait_model.py --config train_config.json --continuous
@@ -26,7 +20,6 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, Dataset
 
 from extract_pose import extract_pose_json
 
@@ -46,8 +39,6 @@ MIRROR_PAIRS = [(3, 4), (5, 6), (7, 8), (9, 10), (11, 12), (13, 14), (15, 16), (
 AFFECTED_SIDES = ["none", "left", "right", "both"]
 AID_TYPES = ["none", "cane", "crutches", "rollator", "walker"]
 
-# Per-frame regression targets:
-# [0]=speed, [1]=cadence, [2..7]=L/R hip/knee/ankle deg, [8]=min_foot_z_m, [9..12]=L/R cycle sin/cos
 FRAME_BIO_KEYS = [
     "walking_speed_ms",
     "cadence_spm",
@@ -62,7 +53,6 @@ FRAME_BIO_SCALES = np.array(
     [2.0, 150.0, 60.0, 60.0, 90.0, 90.0, 45.0, 45.0, 0.15, 1.0, 1.0, 1.0, 1.0],
     dtype=np.float32,
 )
-
 SUMMARY_SCALES = np.array(
     [2.0, 150.0, 80.0, 80.0, 90.0, 90.0, 60.0, 60.0, 1.0, 100.0, 100.0],
     dtype=np.float32,
@@ -138,99 +128,6 @@ def _normalize_2d_view(raw_frames, view_name, idx):
     if n > 1:
         pelvis_vel[1:] = (pts[1:, 0, :] - pts[:-1, 0, :]) / px_h
     return pts_norm[idx], pelvis_vel[idx]
-
-
-def _build_features(p3, pv3, pf, pvf, ps, pvs):
-    def _pv_flat(p, pv):
-        v = np.zeros_like(p)
-        v[1:] = p[1:] - p[:-1]
-        v[:, 0, :] = pv
-        t = p.shape[0]
-        return np.concatenate([p.reshape(t, -1), v.reshape(t, -1)], axis=-1)
-
-    return np.concatenate([_pv_flat(p3, pv3), _pv_flat(pf, pvf), _pv_flat(ps, pvs)], axis=-1)
-
-
-class GaitMultiViewDataset(Dataset):
-    """Multi-view (3D + front 2D + side 2D) dataset with consistent L/R augmentation."""
-
-    def __init__(self, samples, augment=False):
-        self.samples = samples
-        self.augment = augment
-
-    def __len__(self):
-        return len(self.samples)
-
-    def __getitem__(self, idx):
-        s = self.samples[idx]
-        p3, pv3 = s["p3"].copy(), s["pv3"].copy()
-        pf, pvf = s["pf"].copy(), s["pvf"].copy()
-        ps, pvs = s["ps"].copy(), s["pvs"].copy()
-        fbio = s["frame_bio"].copy()
-        fev = s["frame_events"].copy()
-        summ = s["summary"].copy()
-        side_lbl = s["side_label"]
-
-        if self.augment:
-            if random.random() < 0.5:
-                p3[:, :, 0] = -p3[:, :, 0]
-                pv3[:, 0] = -pv3[:, 0]
-                pf[:, :, 0] = -pf[:, :, 0]
-                pvf[:, 0] = -pvf[:, 0]
-                for a, b in MIRROR_PAIRS:
-                    p3[:, [a, b]] = p3[:, [b, a]]
-                    pf[:, [a, b]] = pf[:, [b, a]]
-                    ps[:, [a, b]] = ps[:, [b, a]]
-                for a, b in [(2, 3), (4, 5), (6, 7)]:
-                    fbio[:, [a, b]] = fbio[:, [b, a]]
-                    summ[[a, b]] = summ[[b, a]]
-                fbio[:, [9, 11]] = fbio[:, [11, 9]]
-                fbio[:, [10, 12]] = fbio[:, [12, 10]]
-                summ[[9, 10]] = summ[[10, 9]]
-                fev[:, [0, 1]] = fev[:, [1, 0]]
-                fev[:, [2, 4]] = fev[:, [4, 2]]
-                fev[:, [3, 5]] = fev[:, [5, 3]]
-                if side_lbl == 1:
-                    side_lbl = 2
-                elif side_lbl == 2:
-                    side_lbl = 1
-
-            yaw = random.uniform(-0.14, 0.14)
-            c, sn = np.cos(yaw), np.sin(yaw)
-            x, y = p3[:, :, 0].copy(), p3[:, :, 1].copy()
-            p3[:, :, 0] = c * x - sn * y
-            p3[:, :, 1] = sn * x + c * y
-            pvx, pvy = pv3[:, 0].copy(), pv3[:, 1].copy()
-            pv3[:, 0] = c * pvx - sn * pvy
-            pv3[:, 1] = sn * pvx + c * pvy
-
-            p3 += np.random.normal(0.0, 0.008, size=p3.shape).astype(np.float32)
-            pf += np.random.normal(0.0, 0.006, size=pf.shape).astype(np.float32)
-            ps += np.random.normal(0.0, 0.006, size=ps.shape).astype(np.float32)
-
-            # Random modality dropout (15%) so model learns from all views without over-relying on one
-            r = random.random()
-            if r < 0.05:
-                p3.fill(0.0)
-                pv3.fill(0.0)
-            elif r < 0.10:
-                pf.fill(0.0)
-                pvf.fill(0.0)
-            elif r < 0.15:
-                ps.fill(0.0)
-                pvs.fill(0.0)
-
-        feat = _build_features(p3, pv3, pf, pvf, ps, pvs)
-        return (
-            torch.from_numpy(feat),
-            torch.tensor(s["label"], dtype=torch.long),
-            torch.tensor(side_lbl, dtype=torch.long),
-            torch.tensor(s["aid_label"], dtype=torch.long),
-            torch.from_numpy(fbio),
-            torch.from_numpy(fev),
-            torch.from_numpy(summ),
-            torch.tensor(s["has_bio"], dtype=torch.bool),
-        )
 
 
 def _load_events_map(trial_dir):
@@ -333,21 +230,136 @@ def _load_gt_windows(trial_dir, win, label_id):
         ps, pvs = _normalize_2d_view(sl, "side_left", idx)
         fbio, fev, summ, has_bio = _extract_gt_targets(sl, idx, summary_dict, ev_map)
         out.append({
-            "p3": p3, "pv3": pv3,
-            "pf": pf, "pvf": pvf,
-            "ps": ps, "pvs": pvs,
-            "label": label_id,
-            "side_label": side_id,
-            "aid_label": aid_id,
-            "frame_bio": fbio,
-            "frame_events": fev,
-            "summary": summ,
-            "has_bio": has_bio,
+            "p3": p3, "pv3": pv3, "pf": pf, "pvf": pvf, "ps": ps, "pvs": pvs,
+            "label": label_id, "side_label": side_id, "aid_label": aid_id,
+            "frame_bio": fbio, "frame_events": fev, "summary": summ, "has_bio": has_bio,
         })
     return out
 
 
-def load_dataset(cfg):
+class GPUGaitStore:
+    """Keeps all normalized pose views & targets directly in GPU memory for zero-copy batching."""
+
+    def __init__(self, samples, device):
+        self.device = device
+        self.n = len(samples)
+        self.p3 = torch.from_numpy(np.stack([s["p3"] for s in samples])).to(device)
+        self.pv3 = torch.from_numpy(np.stack([s["pv3"] for s in samples])).to(device)
+        self.pf = torch.from_numpy(np.stack([s["pf"] for s in samples])).to(device)
+        self.pvf = torch.from_numpy(np.stack([s["pvf"] for s in samples])).to(device)
+        self.ps = torch.from_numpy(np.stack([s["ps"] for s in samples])).to(device)
+        self.pvs = torch.from_numpy(np.stack([s["pvs"] for s in samples])).to(device)
+        self.yb = torch.tensor([s["label"] for s in samples], dtype=torch.long, device=device)
+        self.sb = torch.tensor([s["side_label"] for s in samples], dtype=torch.long, device=device)
+        self.ab = torch.tensor([s["aid_label"] for s in samples], dtype=torch.long, device=device)
+        self.fbio = torch.from_numpy(np.stack([s["frame_bio"] for s in samples])).to(device)
+        self.fev = torch.from_numpy(np.stack([s["frame_events"] for s in samples])).to(device)
+        self.summ = torch.from_numpy(np.stack([s["summary"] for s in samples])).to(device)
+        self.has_bio = torch.tensor([s["has_bio"] for s in samples], dtype=torch.bool, device=device)
+
+        swap_idx = list(range(len(JOINT_KEYS)))
+        for a, b in MIRROR_PAIRS:
+            swap_idx[a], swap_idx[b] = b, a
+        self.swap_idx = torch.tensor(swap_idx, dtype=torch.long, device=device)
+
+    @staticmethod
+    def _pv_flat(p, pv):
+        v = torch.zeros_like(p)
+        v[:, 1:] = p[:, 1:] - p[:, :-1]
+        v[:, 0, :] = pv[:, 0:1, :] if pv.dim() == 3 else pv
+        b, t = p.shape[0], p.shape[1]
+        return torch.cat([p.reshape(b, t, -1), v.reshape(b, t, -1)], dim=-1)
+
+    def _assemble_x(self, p3, pv3, pf, pvf, ps, pvs):
+        def _pv(p, pv):
+            v = torch.zeros_like(p)
+            v[:, 1:] = p[:, 1:] - p[:, :-1]
+            v[:, :, 0, :] = pv
+            b, t = p.shape[0], p.shape[1]
+            return torch.cat([p.reshape(b, t, -1), v.reshape(b, t, -1)], dim=-1)
+
+        return torch.cat([_pv(p3, pv3), _pv(pf, pvf), _pv(ps, pvs)], dim=-1)
+
+    def sample_batch(self, batch_size, augment=True):
+        idx = torch.randint(0, self.n, (batch_size,), device=self.device)
+        return self._get_by_idx(idx, augment=augment)
+
+    def all_batches(self, batch_size):
+        for st in range(0, self.n, batch_size):
+            idx = torch.arange(st, min(st + batch_size, self.n), device=self.device)
+            yield self._get_by_idx(idx, augment=False)
+
+    def _get_by_idx(self, idx, augment):
+        p3 = self.p3[idx].clone()
+        pv3 = self.pv3[idx].clone()
+        pf = self.pf[idx].clone()
+        pvf = self.pvf[idx].clone()
+        ps = self.ps[idx].clone()
+        pvs = self.pvs[idx].clone()
+        yb = self.yb[idx]
+        sb = self.sb[idx].clone()
+        ab = self.ab[idx]
+        fbio = self.fbio[idx].clone()
+        fev = self.fev[idx].clone()
+        summ = self.summ[idx].clone()
+        has_bio = self.has_bio[idx]
+
+        if augment:
+            b = p3.shape[0]
+            flip = torch.rand(b, device=self.device) < 0.5
+            if flip.any():
+                p3[flip, :, :, 0] = -p3[flip, :, :, 0]
+                pv3[flip, :, 0] = -pv3[flip, :, 0]
+                pf[flip, :, :, 0] = -pf[flip, :, :, 0]
+                pvf[flip, :, 0] = -pvf[flip, :, 0]
+                p3[flip] = p3[flip][:, :, self.swap_idx]
+                pf[flip] = pf[flip][:, :, self.swap_idx]
+                ps[flip] = ps[flip][:, :, self.swap_idx]
+                fb_f = fbio[flip]
+                for a, c in [(2, 3), (4, 5), (6, 7), (9, 11), (10, 12)]:
+                    fb_f[:, :, [a, c]] = fb_f[:, :, [c, a]]
+                fbio[flip] = fb_f
+                sm_f = summ[flip]
+                for a, c in [(2, 3), (4, 5), (6, 7), (9, 10)]:
+                    sm_f[:, [a, c]] = sm_f[:, [c, a]]
+                summ[flip] = sm_f
+                fe_f = fev[flip]
+                for a, c in [(0, 1), (2, 4), (3, 5)]:
+                    fe_f[:, :, [a, c]] = fe_f[:, :, [c, a]]
+                fev[flip] = fe_f
+                s_old = sb[flip]
+                sb[flip] = torch.where(s_old == 1, 2, torch.where(s_old == 2, 1, s_old))
+
+            yaw = (torch.rand(b, 1, 1, device=self.device) - 0.5) * 0.28
+            c_y, s_y = torch.cos(yaw), torch.sin(yaw)
+            x, y = p3[:, :, :, 0], p3[:, :, :, 1]
+            p3[:, :, :, 0] = c_y * x - s_y * y
+            p3[:, :, :, 1] = s_y * x + c_y * y
+            c_v, s_v = c_y.squeeze(-1), s_y.squeeze(-1)
+            vx, vy = pv3[:, :, 0], pv3[:, :, 1]
+            pv3[:, :, 0] = c_v * vx - s_v * vy
+            pv3[:, :, 1] = s_v * vx + c_v * vy
+
+            p3.add_(torch.randn_like(p3) * 0.008)
+            pf.add_(torch.randn_like(pf) * 0.006)
+            ps.add_(torch.randn_like(ps) * 0.006)
+
+            r = torch.rand(b, device=self.device)
+            m3 = r < 0.05
+            mf = (r >= 0.05) & (r < 0.10)
+            ms = (r >= 0.10) & (r < 0.15)
+            p3[m3] = 0.0
+            pv3[m3] = 0.0
+            pf[mf] = 0.0
+            pvf[mf] = 0.0
+            ps[ms] = 0.0
+            pvs[ms] = 0.0
+
+        xb = self._assemble_x(p3, pv3, pf, pvf, ps, pvs)
+        return xb, yb, sb, ab, fbio, fev, summ, has_bio
+
+
+def load_dataset(cfg, device):
     dataset_dir = cfg["dataset_dir"]
     manifest_path = os.path.join(dataset_dir, "batch_manifest.json")
     with open(manifest_path, "r", encoding="utf-8") as f:
@@ -412,14 +424,11 @@ def load_dataset(cfg):
         else:
             tr_samples.extend(windows)
 
-    return (
-        GaitMultiViewDataset(tr_samples, augment=bool(cfg.get("augment", True))),
-        GaitMultiViewDataset(va_samples, augment=False),
-    )
+    return GPUGaitStore(tr_samples, device), GPUGaitStore(va_samples, device)
 
 
 class GaitMultiTaskModel(nn.Module):
-    def __init__(self, in_dim=266, hidden_dim=128, num_classes=4, dropout=0.30):
+    def __init__(self, in_dim=266, hidden_dim=256, num_layers=3, num_classes=4, dropout=0.25):
         super().__init__()
         self.in_proj = nn.Sequential(
             nn.Linear(in_dim, hidden_dim),
@@ -431,8 +440,11 @@ class GaitMultiTaskModel(nn.Module):
             nn.Conv1d(hidden_dim, hidden_dim, kernel_size=5, padding=2),
             nn.GELU(),
             nn.Dropout(dropout),
+            nn.Conv1d(hidden_dim, hidden_dim, kernel_size=3, padding=1),
+            nn.GELU(),
         )
-        self.gru = nn.GRU(hidden_dim, hidden_dim // 2, num_layers=2, batch_first=True, bidirectional=True, dropout=dropout)
+        self.gru = nn.GRU(hidden_dim, hidden_dim // 2, num_layers=num_layers, batch_first=True, bidirectional=True, dropout=dropout)
+        self.attn = nn.MultiheadAttention(hidden_dim, num_heads=8, dropout=dropout, batch_first=True)
         self.norm = nn.LayerNorm(hidden_dim)
 
         self.cls_head = nn.Sequential(
@@ -466,8 +478,9 @@ class GaitMultiTaskModel(nn.Module):
     def forward(self, x):
         h = self.in_proj(x)
         c = self.conv(h.transpose(1, 2)).transpose(1, 2)
-        out, _ = self.gru(h + c)
-        out = self.norm(out)
+        g, _ = self.gru(h + c)
+        a, _ = self.attn(g, g, g, need_weights=False)
+        out = self.norm(g + a)
         pooled = torch.cat([out.mean(dim=1), out.max(dim=1).values], dim=-1)
         return {
             "cls_logits": self.cls_head(pooled),
@@ -489,13 +502,11 @@ def _compute_losses(out, yb, sb, ab, fbio, fev, summ, has_bio, cls_crit, reg_cri
         loss_phase = phase_crit(out["frame_events"][m][:, :, :2], fev[m][:, :, :2])
         loss_ev = ev_crit(out["frame_events"][m][:, :, 2:], fev[m][:, :, 2:])
         loss_sum = reg_crit(out["summary"][m], summ[m])
-        total = loss_cls + 0.5 * loss_side + 0.4 * loss_aid + 1.5 * loss_bio + 0.5 * loss_phase + 0.3 * loss_ev + 1.0 * loss_sum
-    else:
-        total = loss_cls
-    return total
+        return loss_cls + 0.5 * loss_side + 0.4 * loss_aid + 1.5 * loss_bio + 0.5 * loss_phase + 0.3 * loss_ev + 1.0 * loss_sum
+    return loss_cls
 
 
-def evaluate(model, loader, cls_crit, reg_crit, phase_crit, ev_crit, device, num_classes):
+def evaluate(model, va_store, batch_size, cls_crit, reg_crit, phase_crit, ev_crit, device, num_classes):
     model.eval()
     total_loss, correct, side_ok, aid_ok, total, bio_trials = 0.0, 0, 0, 0, 0, 0
     conf = np.zeros((num_classes, num_classes), dtype=int)
@@ -508,16 +519,7 @@ def evaluate(model, loader, cls_crit, reg_crit, phase_crit, ev_crit, device, num
     scales_sum = torch.from_numpy(SUMMARY_SCALES).to(device)
 
     with torch.no_grad():
-        for xb, yb, sb, ab, fbio, fev, summ, has_bio in loader:
-            xb = xb.to(device, non_blocking=True)
-            yb = yb.to(device, non_blocking=True)
-            sb = sb.to(device, non_blocking=True)
-            ab = ab.to(device, non_blocking=True)
-            fbio = fbio.to(device, non_blocking=True)
-            fev = fev.to(device, non_blocking=True)
-            summ = summ.to(device, non_blocking=True)
-            has_bio = has_bio.to(device, non_blocking=True)
-
+        for xb, yb, sb, ab, fbio, fev, summ, has_bio in va_store.all_batches(batch_size):
             out = model(xb)
             loss = _compute_losses(out, yb, sb, ab, fbio, fev, summ, has_bio, cls_crit, reg_crit, phase_crit, ev_crit)
             total_loss += loss.item() * xb.size(0)
@@ -538,7 +540,6 @@ def evaluate(model, loader, cls_crit, reg_crit, phase_crit, ev_crit, device, num
                 bio_err_sum += (pred_bio[:, :, :9] - true_bio[:, :, :9]).abs().sum(dim=(0, 1)).cpu().numpy()
                 bio_frames += pred_bio.shape[0] * pred_bio.shape[1]
 
-                # Cycle % circular MAE from sin/cos
                 for s_i, c_i in [(9, 10), (11, 12)]:
                     p_ang = torch.atan2(pred_bio[:, :, s_i], pred_bio[:, :, c_i])
                     t_ang = torch.atan2(true_bio[:, :, s_i], true_bio[:, :, c_i])
@@ -587,7 +588,7 @@ def _atomic_write_json(path, payload):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train multi-view gait classifier + full biomechanics predictor")
+    parser = argparse.ArgumentParser(description="Train GPU-accelerated multi-view gait + biomechanics model")
     parser.add_argument("--config", type=str, default="train_config.json", help="Path to train config JSON")
     parser.add_argument("--continuous", action="store_true", help="Run continuously until Ctrl+C")
     parser.add_argument("--max-cycles", type=int, default=None, help="Optional cap on cycles")
@@ -598,21 +599,21 @@ def main():
 
     _set_seed(cfg.get("seed", 42))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    use_amp = bool(cfg.get("amp", True) and device.type == "cuda")
+    use_amp = bool(cfg.get("use_amp", cfg.get("amp", True)) and device.type == "cuda")
 
-    tr_ds, va_ds = load_dataset(cfg)
-    nw = int(cfg.get("num_workers", 0))
-    pin = device.type == "cuda"
-    tr_loader = DataLoader(tr_ds, batch_size=int(cfg.get("batch_size", 16)), shuffle=True, num_workers=nw, pin_memory=pin)
-    va_loader = DataLoader(va_ds, batch_size=int(cfg.get("batch_size", 16)), shuffle=False, num_workers=nw, pin_memory=pin)
+    tr_store, va_store = load_dataset(cfg, device)
+    batch_size = int(cfg.get("batch_size", 32))
+    steps_per_epoch = int(cfg.get("steps_per_epoch", 16))
+    do_aug = bool(cfg.get("augment", True))
 
     classes = cfg["classes"]
-    in_dim = len(JOINT_KEYS) * (6 + 4 + 4)  # 3D (6) + front 2D (4) + side 2D (4) = 266
+    in_dim = len(JOINT_KEYS) * (6 + 4 + 4)
     model = GaitMultiTaskModel(
         in_dim=in_dim,
-        hidden_dim=int(cfg.get("hidden_dim", 128)),
+        hidden_dim=int(cfg.get("hidden_dim", 256)),
+        num_layers=int(cfg.get("num_layers", 3)),
         num_classes=len(classes),
-        dropout=float(cfg.get("dropout", 0.30)),
+        dropout=float(cfg.get("dropout", 0.25)),
     ).to(device)
 
     cls_crit = nn.CrossEntropyLoss(label_smoothing=float(cfg.get("label_smoothing", 0.05)))
@@ -628,7 +629,7 @@ def main():
         num_cycles = int(args.max_cycles)
     is_infinite = num_cycles <= 0
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=float(cfg.get("lr", 1e-3)), weight_decay=float(cfg.get("weight_decay", 1e-2)))
+    optimizer = torch.optim.AdamW(model.parameters(), lr=float(cfg.get("lr", 8e-4)), weight_decay=float(cfg.get("weight_decay", 5e-3)))
     if is_infinite:
         scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
             optimizer, T_0=max(1, epochs_per_cycle), eta_min=float(cfg.get("min_lr", 5e-5))
@@ -653,8 +654,11 @@ def main():
     cycle = 0
     last_eval = None
 
-    print(f"Device: {device} | AMP: {use_amp} | Source: {cfg.get('feature_source', 'multiview')} (3D + front + side_left)")
-    print(f"Dataset loaded: train={len(tr_ds)} windows (aug={cfg.get('augment', True)}), val/test={len(va_ds)} windows")
+    print(
+        f"Device: {device} | AMP: {use_amp} | hidden_dim={cfg.get('hidden_dim', 256)} "
+        f"batch={batch_size} steps/ep={steps_per_epoch} | GPU-resident=True"
+    )
+    print(f"Dataset loaded on {device}: train={tr_store.n} windows (aug={do_aug}), val/test={va_store.n} windows")
 
     def _write_live_status(state):
         payload = {
@@ -684,16 +688,8 @@ def main():
                 global_epoch += 1
                 model.train()
                 tr_loss, tr_correct, tr_total = 0.0, 0, 0
-                for xb, yb, sb, ab, fbio, fev, summ, has_bio in tr_loader:
-                    xb = xb.to(device, non_blocking=True)
-                    yb = yb.to(device, non_blocking=True)
-                    sb = sb.to(device, non_blocking=True)
-                    ab = ab.to(device, non_blocking=True)
-                    fbio = fbio.to(device, non_blocking=True)
-                    fev = fev.to(device, non_blocking=True)
-                    summ = summ.to(device, non_blocking=True)
-                    has_bio = has_bio.to(device, non_blocking=True)
-
+                for _step in range(steps_per_epoch):
+                    xb, yb, sb, ab, fbio, fev, summ, has_bio = tr_store.sample_batch(batch_size, augment=do_aug)
                     optimizer.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", enabled=use_amp):
                         out = model(xb)
@@ -709,7 +705,7 @@ def main():
                     tr_total += xb.size(0)
 
                 scheduler.step()
-                va = evaluate(model, va_loader, cls_crit, reg_crit, phase_crit, ev_crit, device, len(classes))
+                va = evaluate(model, va_store, batch_size, cls_crit, reg_crit, phase_crit, ev_crit, device, len(classes))
                 tr_loss /= max(1, tr_total)
                 tr_acc = tr_correct / max(1, tr_total)
                 lr_now = optimizer.param_groups[0]["lr"]
@@ -719,12 +715,9 @@ def main():
                 if is_best:
                     best_score = score
                     best_meta = {
-                        "epoch": global_epoch,
-                        "cycle": cycle,
-                        "val_loss": round(va["loss"], 4),
-                        "val_acc": round(va["acc"], 4),
-                        "side_acc": round(va["side_acc"], 4),
-                        "aid_acc": round(va["aid_acc"], 4),
+                        "epoch": global_epoch, "cycle": cycle,
+                        "val_loss": round(va["loss"], 4), "val_acc": round(va["acc"], 4),
+                        "side_acc": round(va["side_acc"], 4), "aid_acc": round(va["aid_acc"], 4),
                         "speed_mae_ms": round(va["speed_mae_ms"], 4),
                         "angle_mae_deg": round(va["angle_mae_deg"], 2),
                         "foot_z_mae_mm": round(va["foot_z_mae_mm"], 2),
@@ -756,7 +749,7 @@ def main():
 
             ckpt = torch.load(best_path, map_location=device, weights_only=False)
             model.load_state_dict(ckpt["model_state_dict"])
-            ev = evaluate(model, va_loader, cls_crit, reg_crit, phase_crit, ev_crit, device, len(classes))
+            ev = evaluate(model, va_store, batch_size, cls_crit, reg_crit, phase_crit, ev_crit, device, len(classes))
             last_eval = {
                 "cycle": cycle, "best_epoch": ckpt["epoch"],
                 "loss": round(ev["loss"], 4), "acc": round(ev["acc"], 4),
