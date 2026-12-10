@@ -16,7 +16,7 @@
   "val_split": 0.25,
   "augment": true,
   "use_amp": true,
-  "best_metric": "val_acc",
+  "best_metric": "val_loss",
   "resume_best_each_cycle": true,
   "seed": 42
 }
