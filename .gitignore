@@ -3,3 +3,5 @@ __pycache__/
 *.py[cod]
 *.blend1
 .DS_Store
+samples/*.mp4
+models/*.task

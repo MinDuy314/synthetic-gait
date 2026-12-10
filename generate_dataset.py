@@ -8,6 +8,8 @@ Can be run directly with standard Python OR via Blender:
 
 import argparse
 import csv
+import glob
+import itertools
 import json
 import math
 import os
@@ -30,8 +32,10 @@ if SCRIPT_DIR not in sys.path:
 
 if HAS_BPY:
     from gait_scene import (
+        apply_mocap_simulation,
         apply_patient_textures_and_clothing,
         apply_walking_simulation,
+        compute_min_foot_clearance,
         compute_min_foot_z,
         create_patient,
         extract_world_joints,
@@ -44,7 +48,10 @@ if HAS_BPY:
     )
 
 
-DEFAULT_BLENDER_BIN = "/Applications/Blender.app/Contents/MacOS/Blender"
+AID_CHOICES = ["none", "rollator", "crutches", "cane", "walker"]
+ENV_CHOICES = ["studio", "hospital_hall", "stairs_up", "stairs_down", "parallel_bars", "ramp_up", "ramp_down"]
+GAIT_PROFILE_CHOICES = ["normal", "hemiparetic", "post_op", "shuffling"]
+AFFECTED_SIDE_CHOICES = ["left", "right"]
 
 DEFAULT_CAMERA_PRESETS = {
     "front": (0.0, -9.2, 1.25),
@@ -55,18 +62,41 @@ DEFAULT_CAMERA_PRESETS = {
 }
 
 
+def _default_blender_candidates():
+    """Return platform-appropriate default Blender executable paths."""
+    if sys.platform == "darwin":
+        return [
+            "/Applications/Blender.app/Contents/MacOS/Blender",
+            os.path.expanduser("~/Applications/Blender.app/Contents/MacOS/Blender"),
+        ]
+    if sys.platform == "win32":
+        roots = [
+            os.environ.get("ProgramFiles", r"C:\Program Files"),
+            os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs"),
+        ]
+        matches = []
+        for root in roots:
+            if not root:
+                continue
+            pattern = os.path.join(root, "Blender Foundation", "Blender*", "blender.exe")
+            matches.extend(glob.glob(pattern))
+        return sorted(set(matches), reverse=True)
+    return []
+
+
 def _find_blender_executable(explicit_path=None):
     candidates = [
         explicit_path,
         os.environ.get("BLENDER_BIN"),
-        DEFAULT_BLENDER_BIN,
         shutil.which("blender"),
+        *_default_blender_candidates(),
     ]
     for c in candidates:
         if c and os.path.isfile(c) and os.access(c, os.X_OK):
             return c
     raise FileNotFoundError(
-        "Blender executable not found. Pass --blender-bin /path/to/Blender or set BLENDER_BIN."
+        "Blender executable not found. Pass --blender-bin /path/to/blender or set BLENDER_BIN."
     )
 
 
@@ -149,7 +179,7 @@ def setup_studio_environment(floor_size=26.0):
         bpy.context.collection.objects.link(lobj)
 
 
-def create_camera_rig(views=None, target_point=(0.0, 0.0, 0.90), lens_mm=24.0, res_x=1280, res_y=720):
+def create_camera_rig(views=None, target_point=(0.0, 0.0, 0.90), z_offset=0.0, lens_mm=24.0, res_x=1280, res_y=720):
     if views is None:
         views = ["front", "side_left", "side_right", "oblique_45"]
     scene = bpy.context.scene
@@ -162,7 +192,8 @@ def create_camera_rig(views=None, target_point=(0.0, 0.0, 0.90), lens_mm=24.0, r
     for view_name in views:
         if view_name not in DEFAULT_CAMERA_PRESETS:
             raise ValueError(f"Unknown camera view '{view_name}'. Available: {list(DEFAULT_CAMERA_PRESETS.keys())}")
-        loc = DEFAULT_CAMERA_PRESETS[view_name]
+        px, py, pz = DEFAULT_CAMERA_PRESETS[view_name]
+        loc = (px, py, pz + z_offset)
         cam_data = bpy.data.cameras.new(name=f"Cam_{view_name}")
         cam_data.lens = lens_mm
         cam_data.sensor_width = 36.0
@@ -387,6 +418,21 @@ def _configure_render_engine(scene, samples=16):
     scene.render.image_settings.file_format = "PNG"
 
 
+def _configure_ffmpeg_mp4(scene, mp4_path, start_frame, end_frame, fps):
+    """Configure Blender scene output settings for H.264 MP4 export."""
+    if hasattr(scene.render.image_settings, "media_type"):
+        scene.render.image_settings.media_type = "VIDEO"
+    else:
+        scene.render.image_settings.file_format = "FFMPEG"
+    scene.render.ffmpeg.format = "MPEG4"
+    scene.render.ffmpeg.codec = "H264"
+    scene.render.ffmpeg.constant_rate_factor = "MEDIUM"
+    scene.render.fps = fps
+    scene.frame_start = start_frame
+    scene.frame_end = end_frame
+    scene.render.filepath = mp4_path
+
+
 def _encode_pngs_to_mp4(scene, view_dir, mp4_path, start_frame, end_frame, fps):
     png_files = sorted(f for f in os.listdir(view_dir) if f.endswith(".png"))
     if not png_files:
@@ -408,22 +454,34 @@ def _encode_pngs_to_mp4(scene, view_dir, mp4_path, start_frame, end_frame, fps):
         strip.elements.append(fname)
 
     scene.render.use_sequencer = True
-    if hasattr(scene.render.image_settings, "media_type"):
-        scene.render.image_settings.media_type = "VIDEO"
-    else:
-        scene.render.image_settings.file_format = "FFMPEG"
-    scene.render.ffmpeg.format = "MPEG4"
-    scene.render.ffmpeg.codec = "H264"
-    scene.render.ffmpeg.constant_rate_factor = "MEDIUM"
-    scene.render.fps = fps
-    scene.frame_start = start_frame
-    scene.frame_end = end_frame
-    scene.render.filepath = mp4_path
+    _configure_ffmpeg_mp4(scene, mp4_path, start_frame, end_frame, fps)
 
     bpy.ops.render.render(animation=True)
 
     for strip in list(seq.strips_all):
         seq.strips.remove(strip)
+    scene.render.use_sequencer = prev_use_seq
+    if hasattr(scene.render.image_settings, "media_type"):
+        scene.render.image_settings.media_type = prev_media_type
+    scene.render.image_settings.file_format = prev_format
+    scene.render.filepath = prev_filepath
+    return mp4_path
+
+
+def _render_view_direct_mp4(scene, cam_obj, mp4_path, start_frame, end_frame, fps):
+    """Render a camera view directly to an H.264 MP4 without writing PNG frames."""
+    prev_media_type = getattr(scene.render.image_settings, "media_type", "IMAGE")
+    prev_format = scene.render.image_settings.file_format
+    prev_filepath = scene.render.filepath
+    prev_use_seq = scene.render.use_sequencer
+    prev_cam = scene.camera
+
+    scene.camera = cam_obj
+    scene.render.use_sequencer = False
+    _configure_ffmpeg_mp4(scene, mp4_path, start_frame, end_frame, fps)
+    bpy.ops.render.render(animation=True)
+
+    scene.camera = prev_cam
     scene.render.use_sequencer = prev_use_seq
     if hasattr(scene.render.image_settings, "media_type"):
         scene.render.image_settings.media_type = prev_media_type
@@ -453,6 +511,9 @@ def render_multiview(
     samples=16,
     render_images=True,
     export_video=True,
+    video_only=False,
+    surface_fn=None,
+    env_meta=None,
 ):
     os.makedirs(output_dir, exist_ok=True)
     scene.frame_start = start_frame
@@ -460,7 +521,8 @@ def render_multiview(
     scene.render.fps = fps
     _configure_render_engine(scene, samples=samples)
 
-    if render_images:
+    write_pngs = render_images and not video_only
+    if write_pngs:
         for view_name in cameras:
             os.makedirs(os.path.join(output_dir, view_name), exist_ok=True)
 
@@ -478,7 +540,7 @@ def render_multiview(
         bpy.context.view_layer.update()
 
         joints_3d = extract_world_joints(rig)
-        min_foot_z = compute_min_foot_z(patient_mesh, foot_indices) if (patient_mesh and foot_indices) else 0.0
+        min_foot_z = compute_min_foot_clearance(patient_mesh, foot_indices, surface_fn) if (patient_mesh and foot_indices) else 0.0
         bio = compute_frame_biomechanics(
             frame_index=frame,
             start_frame=start_frame,
@@ -494,7 +556,7 @@ def render_multiview(
         views_2d, image_paths = {}, {}
         for view_name, cam_obj in cameras.items():
             views_2d[view_name] = project_joints_to_2d(scene, cam_obj, joints_3d)
-            if render_images:
+            if write_pngs:
                 scene.camera = cam_obj
                 rel_path = os.path.join(view_name, f"frame_{frame:04d}.png")
                 scene.render.filepath = os.path.join(output_dir, rel_path)
@@ -513,11 +575,16 @@ def render_multiview(
 
     video_paths = {}
     if render_images and export_video:
-        for view_name in cameras:
-            view_dir = os.path.join(output_dir, view_name)
+        for view_name, cam_obj in cameras.items():
             mp4_name = f"{view_name}.mp4"
-            if _encode_pngs_to_mp4(scene, view_dir, os.path.join(output_dir, mp4_name), start_frame, end_frame, fps):
-                video_paths[view_name] = mp4_name
+            mp4_abs = os.path.join(output_dir, mp4_name)
+            if video_only:
+                if _render_view_direct_mp4(scene, cam_obj, mp4_abs, start_frame, end_frame, fps):
+                    video_paths[view_name] = mp4_name
+            else:
+                view_dir = os.path.join(output_dir, view_name)
+                if _encode_pngs_to_mp4(scene, view_dir, mp4_abs, start_frame, end_frame, fps):
+                    video_paths[view_name] = mp4_name
 
     clip_name = os.path.basename(os.path.normpath(output_dir))
     log_csv, events_csv = export_biomechanics_csvs(output_dir, clip_name, biomechanics_rows)
@@ -527,6 +594,7 @@ def render_multiview(
 
     summary = {
         "aid_type": aid_type,
+        "env_type": env_meta["env_type"] if env_meta else "studio",
         "gait_profile": profile_cfg["profile"] if profile_cfg else "normal",
         "affected_side": profile_cfg["affected_side"] if profile_cfg else "none",
         "severity": profile_cfg["severity"] if profile_cfg else 0.0,
@@ -589,9 +657,10 @@ def _parse_args():
     parser.add_argument("--muscle", type=float, default=0.5, help="MPFB muscle macro [0.0..1.0].")
     parser.add_argument("--proportions", type=float, default=0.5, help="MPFB proportions macro [0.0..1.0].")
 
-    parser.add_argument("--aid", choices=["none", "rollator", "crutches"], default="none")
-    parser.add_argument("--gait-profile", choices=["normal", "hemiparetic", "post_op", "shuffling"], default="normal")
-    parser.add_argument("--affected-side", choices=["left", "right"], default="left")
+    parser.add_argument("--aid", choices=[*AID_CHOICES, "random", "all"], default="none")
+    parser.add_argument("--env", choices=[*ENV_CHOICES, "random", "all"], default="studio", help="Rehabilitation environment (studio, hospital_hall, stairs_up, stairs_down, parallel_bars, ramp_up, ramp_down, random, all).")
+    parser.add_argument("--gait-profile", choices=[*GAIT_PROFILE_CHOICES, "random", "all"], default="normal")
+    parser.add_argument("--affected-side", choices=[*AFFECTED_SIDE_CHOICES, "random", "all"], default="left")
     parser.add_argument("--severity", type=float, default=0.7)
     parser.add_argument("--seed", type=int, default=42)
 
@@ -602,6 +671,7 @@ def _parse_args():
     parser.add_argument("--left-amp", type=float, default=1.0)
     parser.add_argument("--right-amp", type=float, default=1.0)
     parser.add_argument("--knee-flex", type=float, default=1.0)
+    parser.add_argument("--leg-adduction", type=float, default=0.10, help="Inward leg adduction angle in radians (0.0=wide A-pose, 0.10=natural, 0.13=narrow).")
 
     parser.add_argument("--views", nargs="+", default=["front", "side_left", "side_right", "oblique_45"])
     parser.add_argument("--res-x", type=int, default=1280)
@@ -610,12 +680,17 @@ def _parse_args():
     parser.add_argument("--no-textures", action="store_true")
     parser.add_argument("--no-render", action="store_true")
     parser.add_argument("--no-video", action="store_true")
+    parser.add_argument("--video-only", "--no-frames", dest="video_only", action="store_true", help="Render MP4 videos directly without saving PNG frame folders.")
     parser.add_argument("--no-blend", action="store_true")
+    parser.add_argument("--mocap", type=str, default=None, help="Optional .bvh or 3D pose .json file to retarget onto MPFB2 with hybrid Foot IK.")
     parser.add_argument("--out", type=str, default=None)
 
-    parser.add_argument("--batch", type=int, default=0, help="Generate N trials; unspecified options are randomized.")
+    parser.add_argument("--batch", type=int, default=0, help="Generate N trials; unspecified or 'random' options are randomized, 'all' cycles through every option.")
     parser.add_argument("--batch-seed", type=int, default=100, help="Master seed for --batch randomization.")
-    return parser.parse_args(raw_argv), _extract_provided_flags(raw_argv)
+    args = parser.parse_args(raw_argv)
+    if "all" in args.views:
+        args.views = list(DEFAULT_CAMERA_PRESETS.keys())
+    return args, _extract_provided_flags(raw_argv)
 
 
 def _resolve_human_macros(args, provided):
@@ -626,8 +701,38 @@ def _resolve_human_macros(args, provided):
         args.weight = weight_kg_to_mpfb_weight(args.weight_kg, args.height)
 
 
-def _sample_batch_args(base_args, provided, rng, sample_idx, batch_root_out):
-    """Copy base_args, locking user-specified options and randomizing unspecified ones."""
+def _build_batch_all_combinations(args):
+    """Return Cartesian product of options explicitly set to 'all' for batch cycling."""
+    all_axes = []
+    for attr, choices in (
+        ("aid", AID_CHOICES),
+        ("env", ENV_CHOICES),
+        ("gait_profile", GAIT_PROFILE_CHOICES),
+        ("affected_side", AFFECTED_SIDE_CHOICES),
+    ):
+        if getattr(args, attr) == "all":
+            all_axes.append((attr, choices))
+    if not all_axes:
+        return []
+    keys = [k for k, _ in all_axes]
+    return [dict(zip(keys, combo)) for combo in itertools.product(*(vals for _, vals in all_axes))]
+
+
+def _resolve_single_random_args(args):
+    """Resolve any 'random' categorical options for a single non-batch run."""
+    rng = random.Random(args.seed)
+    for attr, choices in (
+        ("aid", AID_CHOICES),
+        ("env", ENV_CHOICES),
+        ("gait_profile", GAIT_PROFILE_CHOICES),
+        ("affected_side", AFFECTED_SIDE_CHOICES),
+    ):
+        if getattr(args, attr) == "random":
+            setattr(args, attr, rng.choice(choices))
+
+
+def _sample_batch_args(base_args, provided, rng, sample_idx, batch_root_out, combo_override=None):
+    """Copy base_args, locking user-specified options, cycling 'all' options, and randomizing unspecified/'random' ones."""
     s = argparse.Namespace(**vars(base_args))
     if "height" not in provided:
         s.height = round(rng.uniform(1.54, 1.90), 3)
@@ -652,18 +757,24 @@ def _sample_batch_args(base_args, provided, rng, sample_idx, batch_root_out):
     if "proportions" not in provided:
         s.proportions = round(rng.uniform(0.25, 0.75), 2)
 
-    if "aid" not in provided:
-        s.aid = rng.choice(["none", "rollator", "crutches"])
-    if "gait_profile" not in provided:
-        s.gait_profile = rng.choice(["normal", "hemiparetic", "post_op", "shuffling"])
-    if "affected_side" not in provided:
-        s.affected_side = rng.choice(["left", "right"])
+    combo_override = combo_override or {}
+    for attr, choices in (
+        ("aid", AID_CHOICES),
+        ("env", ENV_CHOICES),
+        ("gait_profile", GAIT_PROFILE_CHOICES),
+        ("affected_side", AFFECTED_SIDE_CHOICES),
+    ):
+        if attr in combo_override:
+            setattr(s, attr, combo_override[attr])
+        elif attr not in provided or getattr(base_args, attr) == "random":
+            setattr(s, attr, rng.choice(choices))
+
     if "severity" not in provided:
         s.severity = 0.0 if s.gait_profile == "normal" else round(rng.uniform(0.35, 0.95), 2)
     if "seed" not in provided:
         s.seed = base_args.batch_seed + sample_idx
 
-    s.out = os.path.join(batch_root_out, f"sample_{sample_idx:03d}_{s.gait_profile}_{s.aid}")
+    s.out = os.path.join(batch_root_out, f"sample_{sample_idx:03d}_{s.gait_profile}_{s.aid}_{s.env}")
     return s
 
 
@@ -693,28 +804,49 @@ def _run_single(args):
     )
 
     if not args.no_textures:
-        apply_patient_textures_and_clothing(mesh_obj, patient_height_m=args.height)
+        apply_patient_textures_and_clothing(mesh_obj, patient_height_m=args.height, seed=args.seed)
 
-    schedule, profile_cfg, foot_indices = apply_walking_simulation(
-        rig,
-        mesh_obj=mesh_obj,
-        start_frame=1,
-        end_frame=args.frames,
-        fps=args.fps,
-        cycle_frames=args.cycle_frames,
-        stride_length_m=args.stride_length,
-        gait_profile=args.gait_profile,
-        affected_side=args.affected_side,
-        severity=args.severity,
-        seed=args.seed,
-        left_amplitude=args.left_amp,
-        right_amplitude=args.right_amp,
-        knee_flexion_scale=args.knee_flex,
-        aid_type=args.aid,
-        patient_height_m=args.height,
+    if getattr(args, "mocap", None):
+        schedule, profile_cfg, foot_indices, env_meta, surface_fn = apply_mocap_simulation(
+            rig,
+            mocap_path=os.path.abspath(args.mocap),
+            mesh_obj=mesh_obj,
+            start_frame=1,
+            end_frame=args.frames,
+            fps=args.fps,
+            patient_height_m=args.height,
+            env_type=args.env,
+        )
+    else:
+        schedule, profile_cfg, foot_indices, env_meta, surface_fn = apply_walking_simulation(
+            rig,
+            mesh_obj=mesh_obj,
+            start_frame=1,
+            end_frame=args.frames,
+            fps=args.fps,
+            cycle_frames=args.cycle_frames,
+            stride_length_m=args.stride_length,
+            gait_profile=args.gait_profile,
+            affected_side=args.affected_side,
+            severity=args.severity,
+            seed=args.seed,
+            left_amplitude=args.left_amp,
+            right_amplitude=args.right_amp,
+            knee_flexion_scale=args.knee_flex,
+            aid_type=args.aid,
+            patient_height_m=args.height,
+            leg_adduction_rad=args.leg_adduction,
+            env_type=args.env,
+        )
+
+    mid_z = 0.5 * (env_meta.get("min_z", 0.0) + env_meta.get("max_z", 0.0))
+    cameras = create_camera_rig(
+        views=args.views,
+        target_point=(0.0, 0.0, mid_z + args.height * 0.52),
+        z_offset=mid_z,
+        res_x=args.res_x,
+        res_y=args.res_y,
     )
-
-    cameras = create_camera_rig(views=args.views, target_point=(0.0, 0.0, args.height * 0.52), res_x=args.res_x, res_y=args.res_y)
     gt_path, audit = render_multiview(
         scene=bpy.context.scene,
         rig=rig,
@@ -732,6 +864,9 @@ def _run_single(args):
         samples=args.samples,
         render_images=not args.no_render,
         export_video=not args.no_video,
+        video_only=args.video_only,
+        surface_fn=surface_fn,
+        env_meta=env_meta,
     )
 
     if not args.no_blend:
@@ -748,18 +883,21 @@ def _run_single(args):
 
 def main():
     args, provided = _parse_args()
-    if args.batch and args.batch > 0:
+    all_combos = _build_batch_all_combinations(args)
+    batch_count = args.batch if (args.batch and args.batch > 0) else len(all_combos)
+    if batch_count > 0:
         batch_root = os.path.abspath(args.out or os.path.join(SCRIPT_DIR, "output", "batch"))
         os.makedirs(batch_root, exist_ok=True)
         rng = random.Random(args.batch_seed)
         manifest = []
-        for idx in range(1, args.batch + 1):
-            sample_args = _sample_batch_args(args, provided, rng, idx, batch_root)
+        for idx in range(1, batch_count + 1):
+            combo = all_combos[(idx - 1) % len(all_combos)] if all_combos else None
+            sample_args = _sample_batch_args(args, provided, rng, idx, batch_root, combo_override=combo)
             age_y = mpfb_age_to_years(sample_args.age)
             w_kg, bmi = mpfb_weight_to_kg_and_bmi(sample_args.weight, sample_args.height)
             print(
-                f"[Batch {idx}/{args.batch}] height={sample_args.height}m age={age_y}y weight={w_kg}kg(BMI {bmi}) "
-                f"aid={sample_args.aid} profile={sample_args.gait_profile} side={sample_args.affected_side} sev={sample_args.severity}"
+                f"[Batch {idx}/{batch_count}] height={sample_args.height}m age={age_y}y weight={w_kg}kg(BMI {bmi}) "
+                f"aid={sample_args.aid} env={sample_args.env} profile={sample_args.gait_profile} side={sample_args.affected_side} sev={sample_args.severity}"
             )
             gt_path, audit, patient_meta = _run_single(sample_args)
             manifest.append({
@@ -777,6 +915,7 @@ def main():
                     "muscle": sample_args.muscle,
                     "proportions": sample_args.proportions,
                     "aid": sample_args.aid,
+                    "env": sample_args.env,
                     "gait_profile": sample_args.gait_profile,
                     "affected_side": sample_args.affected_side,
                     "severity": sample_args.severity,
@@ -789,9 +928,10 @@ def main():
             })
         manifest_path = os.path.join(batch_root, "batch_manifest.json")
         with open(manifest_path, "w", encoding="utf-8") as f:
-            json.dump({"batch_seed": args.batch_seed, "num_samples": args.batch, "locked_flags": sorted(provided), "samples": manifest}, f, indent=2)
+            json.dump({"batch_seed": args.batch_seed, "num_samples": batch_count, "locked_flags": sorted(provided), "samples": manifest}, f, indent=2)
         print(f"Batch complete: {manifest_path}")
     else:
+        _resolve_single_random_args(args)
         _resolve_human_macros(args, provided)
         _run_single(args)
 

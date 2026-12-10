@@ -3,8 +3,9 @@
 Blender + MPFB2 pipeline for generating calibrated-height, multi-camera synthetic walking rehabilitation videos and ground-truth biomechanics logs (`gait_log.csv`, `events.csv`, `ground_truth.json`).
 
 ## Files
-* `gait_scene.py` — MPFB2 patient creation, exact metric height calibration, UV-mapped skin/clothing, 3D walking aids (`rollator`, `crutches`), clinical gait profiles, IK grip, and foot-to-floor grounding.
+* `gait_scene.py` — MPFB2 patient creation, exact metric height calibration, UV-mapped skin/clothing, 3D walking aids (`rollator`, `crutches`, `cane`, `walker`), physiotherapy environments (`stairs_up`, `stairs_down`, `parallel_bars`, `ramp_up`, `ramp_down`), clinical gait profiles, 4-bone Foot IK, and MoCap retargeting.
 * `generate_dataset.py` — CLI entry point (auto-launches inside Blender), multi-camera rendering, unannotated H.264 `.mp4` export, CSV/JSON logging, batch generator, and automated anomaly audit.
+* `extract_pose.py` — Optional helper to extract 3D pose `.json` from real clinical videos (`samples/*.mp4`) for `--mocap` retargeting.
 
 ---
 
@@ -50,9 +51,10 @@ python3 synthetic_gait/generate_dataset.py --gui --height 1.72 --aid rollator --
 ### 2. Walking Aid & Rehabilitation Gait Profile
 | Option | Default | Values / Range | Usage |
 | :--- | :--- | :--- | :--- |
-| `--aid` | `none` | `none`, `rollator`, `crutches` | Walking aid scenario (`rollator` uses 4-wheeled frame + IK hand grip + forward spine curl; `crutches` uses bilateral forearm crutches + finger grip). |
-| `--gait-profile` | `normal` | `normal`, `hemiparetic`, `post_op`, `shuffling` | Clinical gait pattern controlling stance/swing ratio, clearance, knee flexion, and lateral sway (see table below). |
-| `--affected-side` | `left` | `left`, `right` | Affected limb for asymmetric profiles (`hemiparetic`, `post_op`). |
+| `--aid` | `none` | `none`, `rollator`, `crutches`, `cane`, `walker`, `random`, `all` | Walking aid scenario (`rollator`, 4-legged `walker`, bilateral `crutches`, or contralateral `cane`; `random` picks randomly; `all` cycles every aid in a batch). |
+| `--env` | `studio` | `studio`, `hospital_hall`, `stairs_up`, `stairs_down`, `parallel_bars`, `ramp_up`, `ramp_down`, `random`, `all` | Physiotherapy environment (`studio`, `hospital_hall` corridor, `stairs_up`/`stairs_down`, `parallel_bars`, or `ramp_up`/`ramp_down`). |
+| `--gait-profile` | `normal` | `normal`, `hemiparetic`, `post_op`, `shuffling`, `random`, `all` | Clinical gait pattern controlling stance/swing ratio, clearance, knee flexion, and lateral sway (see table below); `random` picks randomly; `all` cycles every profile in a batch. |
+| `--affected-side` | `left` | `left`, `right`, `random`, `all` | Affected limb for asymmetric profiles (`hemiparetic`, `post_op`); `random` picks randomly; `all` cycles `left`/`right` in a batch. |
 | `--severity` | `0.7` | `0.0` – `1.0` | Impairment severity scaling asymmetry, stiffness, step reduction, and sway. |
 | `--seed` | `42` | integer | Random seed controlling step-to-step cycle duration and stride-length jitter. |
 
@@ -74,18 +76,21 @@ python3 synthetic_gait/generate_dataset.py --gui --height 1.72 --aid rollator --
 | `--left-amp` | `1.0` | float | Multiplier applied to left leg hip/knee/ankle range of motion. |
 | `--right-amp` | `1.0` | float | Multiplier applied to right leg hip/knee/ankle range of motion. |
 | `--knee-flex` | `1.0` | float | Multiplier applied to knee flexion on both legs. |
+| `--leg-adduction` | `0.10` | float (radians) | Inward leg adduction angle (`0.0`=wide A-pose, `0.10`=natural, `0.13`=narrow). |
 
 ### 4. Cameras, Rendering & Output
 | Option | Default | Values / Range | Usage |
 | :--- | :--- | :--- | :--- |
-| `--views` | `front side_left side_right oblique_45` | `front`, `side_left`, `side_right`, `oblique_45`, `overhead` | Space-separated list of synchronized calibrated camera angles to render and project. |
+| `--views` | `front side_left side_right oblique_45` | `front`, `side_left`, `side_right`, `oblique_45`, `overhead`, `all` | Space-separated list of synchronized calibrated camera angles to render and project (`all` selects all 5 views). |
 | `--res-x` | `1280` | integer (pixels) | Output image and video width. |
 | `--res-y` | `720` | integer (pixels) | Output image and video height. |
 | `--samples` | `16` | integer | Blender EEVEE TAA render samples per frame (lower like `4`–`8` renders faster). |
 | `--no-textures` | `False` | flag | Skip UV procedural skin and clinical clothing; keep base MPFB mesh look. |
 | `--no-render` | `False` | flag | Skip PNG/MP4 rendering and export JSON/CSV ground truth only (runs in a few seconds). |
 | `--no-video` | `False` | flag | Keep PNG frame folders and logs without encoding `.mp4` videos. |
+| `--video-only` | `False` | flag | Render `.mp4` videos directly without saving PNG frame folders (alias: `--no-frames`). |
 | `--no-blend` | `False` | flag | Skip saving `scene.blend`. |
+| `--mocap` | `None` | path | Optional `.bvh` or 3D pose `.json` file (e.g. from `extract_pose.py`) to retarget onto MPFB2 with hybrid Foot IK. |
 | `--out` | `synthetic_gait/output/demo` *(or `.../batch`)* | path | Output directory (or parent directory when `--batch` is used). |
 
 ### 5. Batch Mode & Launcher
@@ -94,7 +99,7 @@ python3 synthetic_gait/generate_dataset.py --gui --height 1.72 --aid rollator --
 | `--batch` | `0` | integer | When `> 0`, generates `N` trials in `sample_001_...` subfolders + `batch_manifest.json`. Passed flags stay locked; unspecified options randomize (adult ages `25–82 yrs`, `BMI 18.5–31.0`). |
 | `--batch-seed` | `100` | integer | Master random seed for `--batch` sampling. |
 | `--gui` | `False` | flag | *(Python launcher only)* Opens Blender's desktop GUI instead of running headless `--background`. |
-| `--blender-bin` | `/Applications/Blender.app/Contents/MacOS/Blender` | path | *(Python launcher only)* Custom path to the Blender executable (also reads `BLENDER_BIN` env var). |
+| `--blender-bin` | auto-detected (`PATH`, macOS `/Applications/Blender.app`, Windows `Blender Foundation\Blender*\blender.exe`) | path | *(Python launcher only)* Custom path to the Blender executable (also reads `BLENDER_BIN` env var). |
 
 ---
 
@@ -107,3 +112,14 @@ Each generated trial directory contains:
 * **`events.csv`** — Discrete `initial_contact` and `toe_off` events formatted like `gait-analysis/validation_clips/*.events.csv`.
 * **`ground_truth.json`** — Full annotation payload: patient height & segment lengths, summary ROM/speed/cadence, camera intrinsics/extrinsics, 3D & 2D `STANDARD_LANDMARKS`, per-frame biomechanics, and `audit` check results.
 * **`scene.blend`** — Editable Blender scene file.
+
+---
+
+## Training & RunPod Setup
+
+1. Edit [train_config.json](train_config.json) (`epochs_per_cycle: 10`, `num_cycles: 3`, `best_metric: "val_acc"`, `resume_best_each_cycle: true`).
+2. Upload the repo (plus `output/train_dataset`) to a **RunPod PyTorch 2.x** pod and run:
+```bash
+bash runpod_setup.sh
+```
+Checkpoints (`best_model.pt`) and `training_history.json` are saved to `output/checkpoints/`.
